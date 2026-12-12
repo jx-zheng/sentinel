@@ -5,7 +5,7 @@ render_interval_ms = 2000
 ascii_mode = false
 color_mode = "auto" # auto | truecolor | 256 | basic
 theme = "calm-dark"
-max_processes = 5
+max_processes = 16
 
 [intervals]
 fast_secs = 2

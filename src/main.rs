@@ -252,6 +252,7 @@ fn main() {
                         }
                     }
                     Event::Resize(_, _) => {
+                        let _ = guard.terminal.clear();
                         let _ = guard.terminal.draw(|f| {
                             draw_dashboard(f, &snap, &cfg, &theme, paused, show_help, &mut scratch);
                         });

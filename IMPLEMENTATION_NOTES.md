@@ -104,10 +104,25 @@ done
     - `sentinel-slow`: `0.1%` (`00:00:00`)
     - `sentinel-ai`: `0.0%` (`00:00:00`)
 
-## 7. What Was Tested
+## 7. Responsive Layout & Multi-Size `tmux` Verification
+
+- **Root cause of earlier small-pane appearance in large terminals**: Detached `tmux new-session -d -s sentinel -x 120 -y 36` pins the window size to `120x36` unless `window-size latest` and `aggressive-resize on` are enabled; attaching from a large Mac terminal then left a `120x36` box in the top-left with dotted `tmux` void outside it. Both `scripts/launch.sh` and `README.md` now configure `window-size latest` + `aggressive-resize on`.
+- **4-tier responsive breakpoints** (`src/ui/layout.rs`, `src/ui/render.rs`):
+  1. **Extra-wide (`>= 180` cols, `body_h >= 24`)**: 3-column layout (`36% / 32% / 32%`) filling the full width with dedicated `Processes` (top 16 CPU + top 16 Mem side-by-side), `Network` (with secondary IPs and dual RX/TX sparklines), `Access`, `Storage`, `AI Quotas` (with visual progress bars), `Services`, and `Peripherals`, plus per-core mini bars and 240-point sparkline histories.
+  2. **Wide (`120..179` cols, `body_h >= 20`)**: 2-column layout (`52% / 48%`).
+  3. **Medium (`80..119` cols, `body_h >= 16`)**: Compact 2-column grid (`80x24`+).
+  4. **Narrow / Tiny (`< 80` cols or `< 16` body_h)**: Priority-ordered stacked layout.
+- **`Event::Resize` handling**: `src/main.rs` calls `terminal.clear()` before redrawing on resize to prevent stale cells.
+- **Verified live in `tmux`**: Captured and inspected at `80x24`, `120x36`, `200x60`, and `300x80` with zero overlap or stale cells.
+- **Large-pane (`200x60`) 2-minute resource check** (`PID 66287`, binary `1,108,192` bytes):
+  - RSS: `5,404 KB` -> **`5,452 KB` (5.32 MB)** (flat across final samples; larger `ratatui` cell buffer + `HISTORY_LEN = 240`)
+  - Self CPU (`utime + stime` over `120s`): `1.02s / 120s` = **`0.85%` of one core** (`ps` `0.8%`)
+  - Non-AI child CPU: **`0.05%`**
+
+## 8. What Was Tested
 
 - `cargo fmt -- --check`: passed
 - `cargo clippy --all-targets -j 2 -- -D warnings`: passed (0 warnings)
-- `cargo test -j 2`: **21 / 21 unit tests passed** (parsers for `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `/proc/net/wireless`, `/proc/diskstats`, `/proc/<pid>/stat`, `who`, `lsusb`, `tailscale status --json` + HTTP LocalAPI header stripping, `agy usage --json`, `grok_build` JSON + unavailable fallback, config roundtrip/partial/secret permissions, `RingBuf`, formatters, and non-overlapping `compute_layout` across `160x45`, `100x30`, `80x24`, `60x18`, and `40x12`).
-- Live `tmux` verification: `tmux capture-pane -t sentinel -p` verified clean rendering and resize handling at `80x24` (showing System, Network & Access, Storage, AI Quotas, and Services & Peripherals with zero overlap) and `120x36`.
-- 10-minute live soak test (v4) verifying flat `3.50 MB` RSS and exact self + child CPU accounting.
+- `cargo test -j 2`: **22 / 22 unit tests passed** (including `extra_wide_uses_three_columns_and_full_width` and `layout_never_overlaps_across_sizes` across `40x12`..`300x80`).
+- Live `tmux` verification across `80x24`, `120x36`, `200x60`, and `300x80`.
+- 10-minute live soak test (v4 at `120x36`) + 2-minute large-pane check (`200x60`).

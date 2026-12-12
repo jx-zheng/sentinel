@@ -140,7 +140,7 @@ impl Default for GeneralConfig {
             ascii_mode: false,
             color_mode: ColorMode::Auto,
             theme: "calm-dark".to_string(),
-            max_processes: 5,
+            max_processes: 16,
         }
     }
 }
@@ -380,7 +380,7 @@ mod tests {
         let parsed: Config = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(parsed.intervals.fast_secs, 2);
         assert_eq!(parsed.intervals.ai_quota_secs, 300);
-        assert_eq!(parsed.general.max_processes, 5);
+        assert_eq!(parsed.general.max_processes, 16);
     }
 
     #[test]

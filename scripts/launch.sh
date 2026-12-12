@@ -22,8 +22,12 @@ if ! command -v tmux >/dev/null 2>&1; then
 fi
 
 if tmux has-session -t "${SESSION_NAME}" 2>/dev/null; then
+  tmux set-window-option -t "${SESSION_NAME}" window-size latest >/dev/null 2>&1 || true
+  tmux set-window-option -t "${SESSION_NAME}" aggressive-resize on >/dev/null 2>&1 || true
   exec tmux attach-session -t "${SESSION_NAME}"
 else
   tmux new-session -d -s "${SESSION_NAME}" "${BIN}" "$@"
+  tmux set-window-option -t "${SESSION_NAME}" window-size latest >/dev/null 2>&1 || true
+  tmux set-window-option -t "${SESSION_NAME}" aggressive-resize on >/dev/null 2>&1 || true
   exec tmux attach-session -t "${SESSION_NAME}"
 fi

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local, Utc};
 
-pub const HISTORY_LEN: usize = 60;
+pub const HISTORY_LEN: usize = 240;
 
 /// Fixed-capacity ring buffer to prevent unbounded heap growth.
 #[derive(Debug, Clone)]

@@ -48,10 +48,11 @@ Use the included launcher script to attach to or start a `sentinel` session:
 ./scripts/launch.sh
 ```
 
-Or manage it directly:
+Or manage it directly (with `window-size latest` so attaching from a larger terminal automatically fills the full pane):
 
 ```bash
-tmux new-session -d -s sentinel -x 120 -y 36 ~/.local/bin/sentinel
+tmux new-session -d -s sentinel ~/.local/bin/sentinel
+tmux set-window-option -t sentinel window-size latest
 tmux attach -t sentinel
 ```
 
@@ -60,7 +61,7 @@ tmux attach -t sentinel
 Add a `@reboot` cron entry (`crontab -e`) so the detached `sentinel` session starts automatically on boot:
 
 ```cron
-@reboot /usr/bin/tmux new-session -d -s sentinel -x 120 -y 36 $HOME/.local/bin/sentinel
+@reboot /usr/bin/tmux new-session -d -s sentinel $HOME/.local/bin/sentinel && /usr/bin/tmux set-window-option -t sentinel window-size latest
 ```
 
 Or enable a user systemd service (`~/.config/systemd/user/sentinel.service`) if `systemd --user` linger is enabled:
@@ -72,7 +73,8 @@ Description=Sentinel Terminal Dashboard (tmux)
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/tmux new-session -d -s sentinel -x 120 -y 36 %h/.local/bin/sentinel
+ExecStart=/usr/bin/tmux new-session -d -s sentinel %h/.local/bin/sentinel
+ExecStartPost=/usr/bin/tmux set-window-option -t sentinel window-size latest
 ExecStop=/usr/bin/tmux kill-session -t sentinel
 
 [Install]
