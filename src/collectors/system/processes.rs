@@ -5,10 +5,18 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 
+#[derive(Clone, Copy)]
+struct ProcSample {
+    pid: u32,
+    cpu_pct: f32,
+    rss_bytes: u64,
+}
+
 pub struct ProcessCollector {
     max_entries: usize,
     prev_pid_ticks: HashMap<u32, u64>,
     next_pid_ticks: HashMap<u32, u64>,
+    samples: Vec<ProcSample>,
     prev_total_ticks: Option<u64>,
     page_size: u64,
     num_cpus: f32,
@@ -24,6 +32,7 @@ impl ProcessCollector {
             max_entries: max_entries.clamp(1, 16),
             prev_pid_ticks: HashMap::with_capacity(256),
             next_pid_ticks: HashMap::with_capacity(256),
+            samples: Vec::with_capacity(256),
             prev_total_ticks: None,
             page_size,
             num_cpus,
@@ -54,7 +63,7 @@ impl SystemCollector for ProcessCollector {
         };
 
         self.next_pid_ticks.clear();
-        let mut all: Vec<ProcessEntry> = Vec::with_capacity(192);
+        self.samples.clear();
 
         for entry in entries.flatten() {
             let fname = entry.file_name();
@@ -74,7 +83,7 @@ impl SystemCollector for ProcessCollector {
             if f.read_to_string(&mut self.buf).is_err() {
                 continue;
             }
-            let Some((comm, proc_ticks, rss_pages)) = parse_proc_pid_stat(&self.buf) else {
+            let Some((proc_ticks, rss_pages)) = parse_proc_pid_stat_nums(&self.buf) else {
                 continue;
             };
 
@@ -87,30 +96,42 @@ impl SystemCollector for ProcessCollector {
                 _ => 0.0,
             };
 
-            all.push(ProcessEntry {
+            self.samples.push(ProcSample {
                 pid,
-                name: comm,
                 cpu_pct,
                 rss_bytes: rss_pages * self.page_size,
             });
         }
 
         std::mem::swap(&mut self.prev_pid_ticks, &mut self.next_pid_ticks);
-        snap.processes.total_count = all.len();
+        snap.processes.total_count = self.samples.len();
 
-        all.sort_by(|a, b| {
+        self.samples.sort_by(|a, b| {
             b.cpu_pct
                 .partial_cmp(&a.cpu_pct)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
         });
-        let by_cpu: Vec<ProcessEntry> = all.iter().take(self.max_entries).cloned().collect();
+        snap.processes.top_cpu.clear();
+        for s in self.samples.iter().take(self.max_entries) {
+            snap.processes.top_cpu.push(ProcessEntry {
+                pid: s.pid,
+                name: read_pid_comm(s.pid),
+                cpu_pct: s.cpu_pct,
+                rss_bytes: s.rss_bytes,
+            });
+        }
 
-        all.sort_by_key(|a| std::cmp::Reverse(a.rss_bytes));
-        all.truncate(self.max_entries);
-
-        snap.processes.top_cpu = by_cpu;
-        snap.processes.top_mem = all;
+        self.samples.sort_by_key(|a| std::cmp::Reverse(a.rss_bytes));
+        snap.processes.top_mem.clear();
+        for s in self.samples.iter().take(self.max_entries) {
+            snap.processes.top_mem.push(ProcessEntry {
+                pid: s.pid,
+                name: read_pid_comm(s.pid),
+                cpu_pct: s.cpu_pct,
+                rss_bytes: s.rss_bytes,
+            });
+        }
         snap.processes.health = CollectorHealth::Healthy;
     }
 }
@@ -131,7 +152,24 @@ fn read_total_jiffies(buf: &mut String) -> Option<u64> {
     Some(sum)
 }
 
+fn read_pid_comm(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{}/comm", pid))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| pid.to_string())
+}
+
+fn parse_proc_pid_stat_nums(line: &str) -> Option<(u64, u64)> {
+    let rparen = line.rfind(')')?;
+    let rest = line.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let rss: u64 = fields.nth(8)?.parse().ok()?;
+    Some((utime + stime, rss))
+}
+
 /// Parse `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses.
+#[allow(dead_code)]
 pub fn parse_proc_pid_stat(line: &str) -> Option<(String, u64, u64)> {
     let lparen = line.find('(')?;
     let rparen = line.rfind(')')?;

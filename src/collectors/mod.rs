@@ -307,8 +307,11 @@ fn spawn_slow_worker(
             let mut snap = Snapshot::default();
             let mut last_seq = 0u64;
             let interval = Duration::from_secs(cfg.intervals.slow_secs.max(2));
+            let mut slow_tick: u64 = 0;
+            let mut cached_systemd: (Vec<String>, bool) = (Vec::new(), false);
 
             while !stop.load(Ordering::Relaxed) {
+                let mut forced = false;
                 if !paused.load(Ordering::Relaxed) {
                     storage.collect(&mut snap);
                     periph.collect(&mut snap);
@@ -316,19 +319,26 @@ fn spawn_slow_worker(
                     for svc in &mut integrations {
                         svc_statuses.push(svc.collect(&cfg));
                     }
-                    let (failed_units, reboot_required) =
-                        services::systemd::collect_systemd_summary(&cfg);
+                    if slow_tick.is_multiple_of(4) {
+                        cached_systemd = services::systemd::collect_systemd_summary(&cfg);
+                    }
+                    slow_tick = slow_tick.wrapping_add(1);
                     let _ = tx.send(UpdateMsg::Slow {
                         storage: snap.storage.clone(),
                         peripherals: snap.peripherals.clone(),
                         integrations: IntegrationsSnapshot {
                             services: svc_statuses,
-                            failed_units,
-                            reboot_required,
+                            failed_units: cached_systemd.0.clone(),
+                            reboot_required: cached_systemd.1,
                         },
                     });
                 }
-                wait_interval_or_wake(&stop, &wake_lock, &mut last_seq, interval);
+                if wait_interval_or_wake(&stop, &wake_lock, &mut last_seq, interval) {
+                    forced = true;
+                }
+                if forced {
+                    slow_tick = 0;
+                }
             }
         })
         .expect("spawn slow worker")

@@ -8,6 +8,10 @@ use std::time::{Duration, SystemTime};
 
 pub struct AccessCollector {
     who_path: Option<String>,
+    cached_utmp_meta: Option<(u64, SystemTime)>,
+    cached_sessions: Vec<SessionEntry>,
+    cached_users: Vec<String>,
+    cached_ssh_count: usize,
     cached_auth_meta: Option<(u64, SystemTime)>,
     cached_failed_ssh: Option<usize>,
 }
@@ -16,6 +20,10 @@ impl AccessCollector {
     pub fn new() -> Self {
         Self {
             who_path: find_binary("who").map(|p| p.to_string_lossy().into_owned()),
+            cached_utmp_meta: None,
+            cached_sessions: Vec::new(),
+            cached_users: Vec::new(),
+            cached_ssh_count: 0,
             cached_auth_meta: None,
             cached_failed_ssh: None,
         }
@@ -33,6 +41,25 @@ impl SystemCollector for AccessCollector {
             return;
         };
 
+        let utmp_meta = ["/var/run/utmp", "/run/utmp"]
+            .iter()
+            .find_map(|p| fs::metadata(p).ok())
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        let utmp_unchanged = matches!(
+            (self.cached_utmp_meta, utmp_meta),
+            (Some(prev), Some(cur)) if prev == cur
+        );
+
+        if utmp_unchanged {
+            snap.access.sessions.clone_from(&self.cached_sessions);
+            snap.access.logged_in_users.clone_from(&self.cached_users);
+            snap.access.ssh_session_count = self.cached_ssh_count;
+            snap.access.failed_ssh_count = self.count_recent_failed_ssh("/var/log/auth.log");
+            snap.access.health = CollectorHealth::Healthy;
+            return;
+        }
+
         match run_command_timeout(who_bin, &[], Duration::from_secs(2), 16 * 1024) {
             Ok(out) if out.status_code == Some(0) => {
                 let sessions = parse_who_output(&out.stdout);
@@ -44,9 +71,14 @@ impl SystemCollector for AccessCollector {
                         ssh_count += 1;
                     }
                 }
-                snap.access.sessions = sessions;
-                snap.access.logged_in_users = users.into_iter().collect();
-                snap.access.ssh_session_count = ssh_count;
+                self.cached_utmp_meta = utmp_meta;
+                self.cached_sessions = sessions;
+                self.cached_users = users.into_iter().collect();
+                self.cached_ssh_count = ssh_count;
+
+                snap.access.sessions.clone_from(&self.cached_sessions);
+                snap.access.logged_in_users.clone_from(&self.cached_users);
+                snap.access.ssh_session_count = self.cached_ssh_count;
                 snap.access.failed_ssh_count = self.count_recent_failed_ssh("/var/log/auth.log");
                 snap.access.health = CollectorHealth::Healthy;
             }

@@ -4,7 +4,7 @@ A lightweight, extensible always-on terminal command centre for Linux systems: h
 
 ## Features
 
-- **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, fixed-size ring buffers, zero busy-waiting, sub-10 MB RSS, and <0.5% steady-state CPU.
+- **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, Unix socket Tailscale LocalAPI, fixed-size ring buffers, zero busy-waiting, ~3.5 MB RSS (flat in 10-minute soak), and ~0.66% steady-state self CPU of one Raspberry Pi 4 core (~1.04% combined including periodic `agy` AI quota checks at the default 300s interval).
 - **Layered, extensible architecture**:
   1. **Core system collectors** (`SystemCollector`): CPU, per-core usage, temperature, frequency/governor, undervoltage/throttling, fan/cooling, memory, swap, top processes, mounts, disk I/O, block devices, network interface/Wi-Fi/throughput, SSH sessions, and attached peripherals.
   2. **Service integrations** (`ServiceIntegration`): Tailscale, Pi-hole, Syncthing, Docker, plus systemd failed-unit and reboot-required monitoring. Optional tools auto-detect without clutter when absent.

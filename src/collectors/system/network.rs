@@ -116,24 +116,27 @@ impl SystemCollector for NetworkCollector {
             }
 
             // Wi-Fi signal from /proc/net/wireless + cached SSID lookup
-            if let Ok(wireless) = fs::read_to_string("/proc/net/wireless") {
-                snap.network.wifi_signal_dbm = parse_wireless_dbm(&wireless, iface);
-                if snap.network.wifi_signal_dbm.is_some() {
-                    let due = self
-                        .last_wifi_check
-                        .map(|t| t.elapsed() >= Duration::from_secs(15))
-                        .unwrap_or(true);
-                    if due {
-                        self.last_wifi_check = Some(now);
-                        self.cached_ssid = query_wifi_ssid(
-                            iface,
-                            self.iwgetid_path.as_deref(),
-                            self.iw_path.as_deref(),
-                        );
+            self.buf.clear();
+            if let Ok(mut wf) = fs::File::open("/proc/net/wireless") {
+                if wf.read_to_string(&mut self.buf).is_ok() {
+                    snap.network.wifi_signal_dbm = parse_wireless_dbm(&self.buf, iface);
+                    if snap.network.wifi_signal_dbm.is_some() {
+                        let due = self
+                            .last_wifi_check
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                        if due {
+                            self.last_wifi_check = Some(now);
+                            self.cached_ssid = query_wifi_ssid(
+                                iface,
+                                self.iwgetid_path.as_deref(),
+                                self.iw_path.as_deref(),
+                            );
+                        }
+                        snap.network.wifi_ssid.clone_from(&self.cached_ssid);
+                    } else {
+                        snap.network.wifi_ssid = None;
                     }
-                    snap.network.wifi_ssid.clone_from(&self.cached_ssid);
-                } else {
-                    snap.network.wifi_ssid = None;
                 }
             }
         } else {

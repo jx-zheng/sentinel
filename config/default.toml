@@ -1,17 +1,17 @@
 # Sentinel default configuration
 
 [general]
-render_interval_ms = 1000
+render_interval_ms = 2000
 ascii_mode = false
 color_mode = "auto" # auto | truecolor | 256 | basic
 theme = "calm-dark"
 max_processes = 5
 
 [intervals]
-fast_secs = 1
-medium_secs = 5
+fast_secs = 2
+medium_secs = 10
 slow_secs = 15
-ai_quota_secs = 60
+ai_quota_secs = 300
 
 [thresholds]
 cpu_warn = 70.0
@@ -62,7 +62,7 @@ api_key_env = "SYNCTHING_API_KEY"
 [ai_providers.antigravity]
 enabled = true
 timeout_secs = 15
-interval_secs = 60
+interval_secs = 300
 
 [ai_providers.grok_build]
 enabled = true
@@ -70,4 +70,4 @@ api_key_env = "GROK_BUILD_API_KEY"
 # secret_file = "~/.config/sentinel/grok_build.secret"
 # status_file = "~/.config/sentinel/grok_usage.json"
 timeout_secs = 10
-interval_secs = 60
+interval_secs = 300

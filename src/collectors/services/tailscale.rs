@@ -3,7 +3,12 @@ use crate::collectors::ServiceIntegration;
 use crate::config::Config;
 use crate::model::{CollectorHealth, ServiceStatus};
 use serde::Deserialize;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
+
+const TAILSCALED_SOCK: &str = "/run/tailscale/tailscaled.sock";
 
 pub struct TailscaleIntegration {
     bin_path: Option<String>,
@@ -23,6 +28,15 @@ impl ServiceIntegration for TailscaleIntegration {
     }
 
     fn collect(&mut self, cfg: &Config) -> ServiceStatus {
+        // Prefer Tailscale LocalAPI over Unix socket (zero subprocess overhead).
+        if Path::new(TAILSCALED_SOCK).exists() {
+            if let Ok(json_body) = query_tailscale_socket(TAILSCALED_SOCK) {
+                if let Ok(st) = parse_tailscale_status(&json_body) {
+                    return st;
+                }
+            }
+        }
+
         let Some(ref bin) = self.bin_path else {
             return ServiceStatus {
                 name: "Tailscale".into(),
@@ -73,6 +87,42 @@ impl ServiceIntegration for TailscaleIntegration {
                 health: CollectorHealth::Unavailable(e),
             },
         }
+    }
+}
+
+fn query_tailscale_socket(sock_path: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream
+        .write_all(b"GET /localapi/v0/status HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n")
+        .map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let max_bytes = 256 * 1024;
+    while raw.len() < max_bytes {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(max_bytes - raw.len());
+                raw.extend_from_slice(&chunk[..take]);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    strip_http_headers(&text).map(str::to_string)
+}
+
+pub fn strip_http_headers(http_resp: &str) -> Result<&str, String> {
+    if let Some((_, body)) = http_resp.split_once("\r\n\r\n") {
+        Ok(body)
+    } else if let Some((_, body)) = http_resp.split_once("\n\n") {
+        Ok(body)
+    } else {
+        Err("malformed HTTP response from tailscaled socket".to_string())
     }
 }
 
@@ -229,5 +279,13 @@ mod tests {
         assert!(st.active);
         assert!(st.summary.contains("1/2 peers"));
         assert_eq!(st.details[0], "rpi.taila718b6.ts.net (100.91.22.84)");
+    }
+
+    #[test]
+    fn strips_http_headers_from_localapi_response() {
+        let raw_http = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"BackendState\":\"Running\"}";
+        let body = strip_http_headers(raw_http).unwrap();
+        let st = parse_tailscale_status(body).unwrap();
+        assert!(st.active);
     }
 }

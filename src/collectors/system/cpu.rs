@@ -24,6 +24,9 @@ pub struct CpuCollector {
     last_slow_check: Option<Instant>,
     cached_throttled: Option<String>,
     cached_undervolt: Option<bool>,
+    last_freq_meta: Option<Instant>,
+    cached_max_freq_mhz: Option<u32>,
+    cached_governor: Option<String>,
 }
 
 impl CpuCollector {
@@ -49,6 +52,9 @@ impl CpuCollector {
             last_slow_check: None,
             cached_throttled: None,
             cached_undervolt: None,
+            last_freq_meta: None,
+            cached_max_freq_mhz: None,
+            cached_governor: None,
         }
     }
 }
@@ -92,22 +98,38 @@ impl SystemCollector for CpuCollector {
             snap.cpu.health = CollectorHealth::Unavailable("failed to parse /proc/stat".into());
         }
 
-        snap.cpu.temp_c = self.thermal_path.as_deref().and_then(read_millideg_c);
+        snap.cpu.temp_c = self
+            .thermal_path
+            .as_deref()
+            .and_then(|p| read_millideg_c(p, &mut self.buf));
 
-        snap.cpu.freq_mhz =
-            read_khz_as_mhz("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
-        snap.cpu.max_freq_mhz =
-            read_khz_as_mhz("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
-        snap.cpu.governor =
-            fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+        snap.cpu.freq_mhz = read_khz_as_mhz(
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            &mut self.buf,
+        );
+
+        let freq_meta_due = self
+            .last_freq_meta
+            .map(|t| t.elapsed() >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if freq_meta_due {
+            self.last_freq_meta = Some(Instant::now());
+            self.cached_max_freq_mhz = read_khz_as_mhz(
+                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq",
+                &mut self.buf,
+            );
+            self.cached_governor = read_trimmed(
+                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+                &mut self.buf,
+            );
+        }
+        snap.cpu.max_freq_mhz = self.cached_max_freq_mhz;
+        snap.cpu.governor.clone_from(&self.cached_governor);
 
         // Undervoltage / throttling: prefer /sys hwmon alarm (zero-cost, no sudo)
         if let Some(ref alarm_path) = self.volt_alarm_path {
-            if let Ok(raw) = fs::read_to_string(alarm_path) {
-                let alarm = raw.trim() == "1";
+            if let Some(raw) = read_trimmed(alarm_path, &mut self.buf) {
+                let alarm = raw == "1";
                 snap.cpu.undervoltage = Some(alarm);
                 snap.cpu.throttled_summary = Some(if alarm {
                     "UNDERVOLTAGE".to_string()
@@ -254,15 +276,25 @@ fn find_hwmon_alarm_path() -> Option<String> {
     None
 }
 
-fn read_millideg_c(path: &str) -> Option<f32> {
-    let raw = fs::read_to_string(path).ok()?;
-    let val: f32 = raw.trim().parse().ok()?;
+fn read_into_buf<'a>(path: &str, buf: &'a mut String) -> Option<&'a str> {
+    buf.clear();
+    let mut f = fs::File::open(path).ok()?;
+    f.read_to_string(buf).ok()?;
+    Some(buf.trim())
+}
+
+fn read_trimmed(path: &str, buf: &mut String) -> Option<String> {
+    let s = read_into_buf(path, buf)?;
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn read_millideg_c(path: &str, buf: &mut String) -> Option<f32> {
+    let val: f32 = read_into_buf(path, buf)?.parse().ok()?;
     Some(if val > 1000.0 { val / 1000.0 } else { val })
 }
 
-fn read_khz_as_mhz(path: &str) -> Option<u32> {
-    let raw = fs::read_to_string(path).ok()?;
-    let khz: u32 = raw.trim().parse().ok()?;
+fn read_khz_as_mhz(path: &str, buf: &mut String) -> Option<u32> {
+    let khz: u32 = read_into_buf(path, buf)?.parse().ok()?;
     Some(khz / 1000)
 }
 

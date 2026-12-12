@@ -3,16 +3,20 @@ use crate::collectors::SystemCollector;
 use crate::model::{CollectorHealth, Snapshot};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct PeripheralsCollector {
     lsusb_path: Option<String>,
+    last_lsusb_check: Option<Instant>,
+    cached_lsusb: Vec<String>,
 }
 
 impl PeripheralsCollector {
     pub fn new() -> Self {
         Self {
             lsusb_path: find_binary("lsusb").map(|p| p.to_string_lossy().into_owned()),
+            last_lsusb_check: None,
+            cached_lsusb: Vec::new(),
         }
     }
 }
@@ -23,12 +27,23 @@ impl SystemCollector for PeripheralsCollector {
     }
 
     fn collect(&mut self, snap: &mut Snapshot) {
-        if let Some(ref lsusb) = self.lsusb_path {
-            if let Ok(out) = run_command_timeout(lsusb, &[], Duration::from_secs(2), 32 * 1024) {
-                if out.status_code == Some(0) {
-                    snap.peripherals.usb_devices = parse_lsusb(&out.stdout);
+        if Path::new("/sys/bus/usb/devices").is_dir() {
+            snap.peripherals.usb_devices = read_sysfs_usb_devices();
+        } else if let Some(ref lsusb) = self.lsusb_path {
+            let due = self
+                .last_lsusb_check
+                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                .unwrap_or(true);
+            if due {
+                self.last_lsusb_check = Some(Instant::now());
+                if let Ok(out) = run_command_timeout(lsusb, &[], Duration::from_secs(2), 32 * 1024)
+                {
+                    if out.status_code == Some(0) {
+                        self.cached_lsusb = parse_lsusb(&out.stdout);
+                    }
                 }
             }
+            snap.peripherals.usb_devices.clone_from(&self.cached_lsusb);
         }
 
         snap.peripherals.bluetooth_status = detect_bluetooth();
@@ -37,6 +52,37 @@ impl SystemCollector for PeripheralsCollector {
         snap.peripherals.buses = detect_hw_buses();
         snap.peripherals.health = CollectorHealth::Healthy;
     }
+}
+
+fn read_sysfs_usb_devices() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Skip root hubs (usb1, usb2...) and per-interface entries (1-1:1.0)
+        if name_str.starts_with("usb") || name_str.contains(':') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(product) = fs::read_to_string(path.join("product")) else {
+            continue;
+        };
+        let prod = product.trim();
+        if prod.is_empty() {
+            continue;
+        }
+        let label = match fs::read_to_string(path.join("manufacturer")) {
+            Ok(m) if !m.trim().is_empty() => format!("{} {}", m.trim(), prod),
+            _ => prod.to_string(),
+        };
+        devices.push(label);
+    }
+    devices.sort();
+    devices.truncate(12);
+    devices
 }
 
 pub fn parse_lsusb(stdout: &str) -> Vec<String> {
