@@ -1,0 +1,69 @@
+# Sentinel example configuration
+# Copy to ~/.config/sentinel/config.toml and customize.
+# NEVER commit real API keys, tokens, or cookies.
+
+[general]
+render_interval_ms = 3000
+ascii_mode = false
+color_mode = "auto"
+theme = "calm-dark"
+max_processes = 16
+
+[intervals]
+fast_secs = 3
+medium_secs = 15
+slow_secs = 15
+ai_quota_secs = 300
+
+[thresholds]
+cpu_warn = 70.0
+cpu_crit = 90.0
+mem_warn = 75.0
+mem_crit = 90.0
+temp_warn = 65.0
+temp_crit = 80.0
+disk_warn = 80.0
+disk_crit = 92.0
+
+[panels]
+system = true
+storage = true
+network = true
+access = true
+ai_quotas = true
+services = true
+peripherals = true
+
+[storage]
+# Leave include_mounts empty to auto-discover meaningful mounts
+include_mounts = []
+exclude_mounts = ["/snap", "/run", "/sys", "/proc", "/dev"]
+
+[services]
+auto_detect = true
+systemd_units = ["ssh.service", "tailscaled.service"]
+
+[services.syncthing]
+# Set enabled = true/false to override auto-detection
+# enabled = true
+api_url = "http://127.0.0.1:8384"
+api_key_env = "SYNCTHING_API_KEY"
+# Optional chmod 0600 file containing the key (never commit):
+# secret_file = "~/.config/sentinel/syncthing.secret"
+
+[ai_providers.antigravity]
+enabled = true
+# Optional explicit path if `agy` is not in PATH:
+# command = "/home/user/.local/bin/agy"
+timeout_secs = 15
+interval_secs = 300
+
+[ai_providers.grok_build]
+enabled = true
+# Optional explicit CLI binary or local JSON status file:
+# command = "grok-build"
+# status_file = "~/.config/sentinel/grok_usage.json"
+api_key_env = "GROK_BUILD_API_KEY"
+# secret_file = "~/.config/sentinel/grok_build.secret"
+timeout_secs = 20
+interval_secs = 300

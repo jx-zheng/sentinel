@@ -1,0 +1,9 @@
+/target/
+Cargo.lock
+sentinel.toml
+*.local.toml
+*.secret
+*.secret.*
+*.key
+*.log
+.DS_Store

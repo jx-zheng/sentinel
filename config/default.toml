@@ -1,0 +1,73 @@
+# Sentinel default configuration
+
+[general]
+render_interval_ms = 3000
+ascii_mode = false
+color_mode = "auto" # auto | truecolor | 256 | basic
+theme = "calm-dark"
+max_processes = 16
+
+[intervals]
+fast_secs = 3
+medium_secs = 15
+slow_secs = 15
+ai_quota_secs = 300
+
+[thresholds]
+cpu_warn = 70.0
+cpu_crit = 90.0
+mem_warn = 75.0
+mem_crit = 90.0
+temp_warn = 65.0
+temp_crit = 80.0
+disk_warn = 80.0
+disk_crit = 92.0
+
+[panels]
+system = true
+storage = true
+network = true
+access = true
+ai_quotas = true
+services = true
+peripherals = true
+
+[storage]
+include_mounts = []
+exclude_mounts = ["/snap", "/run", "/sys", "/proc", "/dev"]
+exclude_fs_types = [
+  "tmpfs", "devtmpfs", "squashfs", "proc", "sysfs", "cgroup2", "cgroup",
+  "pstore", "bpf", "autofs", "hugetlbfs", "mqueue", "debugfs", "tracefs",
+  "fusectl", "configfs", "securityfs", "binfmt_misc", "devpts", "overlay"
+]
+
+[services]
+auto_detect = true
+systemd_units = ["ssh.service", "tailscaled.service"]
+
+[services.tailscale]
+# enabled = true
+
+[services.pihole]
+# enabled = true
+
+[services.syncthing]
+api_url = "http://127.0.0.1:8384"
+api_key_env = "SYNCTHING_API_KEY"
+# secret_file = "~/.config/sentinel/syncthing.secret"
+
+[services.docker]
+# enabled = true
+
+[ai_providers.antigravity]
+enabled = true
+timeout_secs = 15
+interval_secs = 300
+
+[ai_providers.grok_build]
+enabled = true
+api_key_env = "GROK_BUILD_API_KEY"
+# secret_file = "~/.config/sentinel/grok_build.secret"
+# status_file = "~/.config/sentinel/grok_usage.json"
+timeout_secs = 20
+interval_secs = 300
