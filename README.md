@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.svg" alt="Sentinel logo" width="120">
+</p>
+
 # Sentinel
 
 A lightweight, extensible always-on terminal command centre for Linux systems: hardware health, network & SSH access, storage, installed services, attached peripherals, and AI tool usage quotas in a single calm TUI designed for a permanent `tmux` pane.
