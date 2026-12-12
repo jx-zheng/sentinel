@@ -4,11 +4,11 @@ A lightweight, extensible always-on terminal command centre for Linux systems: h
 
 ## Features
 
-- **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, Unix socket Tailscale LocalAPI, fixed-size ring buffers, zero busy-waiting, ~3.5 MB RSS (flat in 10-minute soak), and ~0.66% steady-state self CPU of one Raspberry Pi 4 core (~1.04% combined including periodic `agy` AI quota checks at the default 300s interval).
+- **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, Unix socket Tailscale LocalAPI, fixed-size ring buffers, zero busy-waiting, ~3.5 MB RSS (`120x36`, flat in 10-minute soak; ~5.3 MB at `200x60`), and ~0.66% steady-state self CPU at 2s updates (defaults tuned to `3s` fast/render and `15s` medium for <0.5% single-core self CPU; external `agy`/`grok` CLIs run every `300s`).
 - **Layered, extensible architecture**:
   1. **Core system collectors** (`SystemCollector`): CPU, per-core usage, temperature, frequency/governor, undervoltage/throttling, fan/cooling, memory, swap, top processes, mounts, disk I/O, block devices, network interface/Wi-Fi/throughput, SSH sessions, and attached peripherals.
   2. **Service integrations** (`ServiceIntegration`): Tailscale, Pi-hole, Syncthing, Docker, plus systemd failed-unit and reboot-required monitoring. Optional tools auto-detect without clutter when absent.
-  3. **AI usage providers** (`AiQuotaProvider`): Antigravity (`agy usage --json`) and Grok Build, normalized into a common quota model (`provider`, `model group`, `window`, `used/limit/remaining`, `% remaining`, `reset time + countdown`, `health/staleness`).
+  3. **AI usage providers** (`AiQuotaProvider`): Antigravity (`agy usage --json`) and Grok Build (`grok usage --json`), normalized into a common quota model (`provider`, `model group`, `window`, `used/limit/remaining`, `% used`, `reset time + countdown`, `health/staleness`).
   4. **Responsive TUI**: Calm dark theme, green/amber/red thresholds, truecolor/256/basic fallback, Unicode & ASCII modes, and automatic multi-column to stacked layout across wide, `80x24`, and small panes.
 
 ## Building and Installing
@@ -157,7 +157,7 @@ src/
 ## AI Quota Sources and Limitations
 
 - **Antigravity**: Uses `agy usage --json`, which returns exact model groups (`Gemini Models`, `Claude and GPT models`), `remaining_fraction`, and RFC3339 `reset_time` values for `5h` and `weekly` windows. Cached across refreshes and marked `STALE` with the last successful timestamp if `agy` fails.
-- **Grok Build**: Checks a configured `status_file` (JSON) or local `grok-build` / `grok` CLI (`usage --json`). If neither is present on the host, it cleanly displays `quota source unavailable` without fabricating numbers or exposing credentials.
+- **Grok Build**: Uses `grok usage --json` (or `grok-build` / a configured `status_file`). `grok` v2.0.15 `usage --json` currently exposes a single plan-level monthly percentage (`plan`, `period`, `usedPercent`, `resetsAt`) rather than separate Grok vs other-provider pools; if a custom `status_file` provides multiple groups, Sentinel renders all of them. If neither CLI nor `status_file` is present, it displays `quota source unavailable` without fabricating numbers.
 
 ## Troubleshooting
 

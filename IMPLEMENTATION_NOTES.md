@@ -18,8 +18,8 @@ Defined in `src/collectors/mod.rs`:
 - `AiQuotaProvider`: `fn name(&self) -> &'static str`, `fn interval_secs(&self, cfg: &Config) -> u64`, `fn collect(&mut self, cfg: &Config) -> AiProviderQuota`.
 
 Background scheduling runs across four independent non-blocking tiers (with adaptive `crossterm::event::poll` sleeping until the next render tick):
-- **Fast** (default `2s`, UI render `2000ms`): host uptime/load, CPU + temperature + frequency + voltage alarm, memory/swap, network throughput.
-- **Medium** (default `10s`): top CPU/memory processes (zero-alloc scan; `/proc/<pid>/comm` read only for top winners), active SSH/logged-in sessions (`utmp`-mtime-cached `who`), mtime-cached `/var/log/auth.log` tail check.
+- **Fast** (default `3s`, UI render `3000ms`): host uptime/load, CPU + temperature + frequency + voltage alarm, memory/swap, network throughput.
+- **Medium** (default `15s`): top CPU/memory processes (zero-alloc scan; `/proc/<pid>/comm` read only for top winners), active SSH/logged-in sessions (`utmp`-mtime-cached `who`), mtime-cached `/var/log/auth.log` tail check.
 - **Slow** (default `15s`): mounts/disk I/O/block devices, sysfs USB & peripherals, service integrations, `systemd` summary (every 4th slow tick = `60s`, or on `r`).
 - **AI** (default `300s`): `Antigravity` and `Grok Build` quota checks with cached last-good fallback and `Stale` / `Unavailable` states.
 
@@ -35,19 +35,20 @@ Verified on `rpi` (Raspberry Pi 4 Model B Rev 1.5, `aarch64`, Ubuntu 24.04.5 LTS
 - **Network**: `/proc/net/dev`, `/proc/net/route`, `libc::getifaddrs`, `/sys/class/net/<iface>/{operstate,speed}` (route/IPs/link cached 10s), `/proc/net/wireless` (`wlan0` dBm).
 - **Access**: `who` gated on `/var/run/utmp` mtime/size (0 spawns in steady state) + `/var/log/auth.log` mtime/size-cached tail (readable via `adm` group without `sudo`).
 - **Peripherals**: `/sys/bus/usb/devices` (direct sysfs, 0 `lsusb` spawns; `lsusb` retained as fallback), `/sys/class/bluetooth`, `/sys/class/drm/*/status`, `/sys/class/video4linux/video*/name` (filtering SoC codec/ISP nodes), `/dev/{gpiomem,i2c-*,spidev*}`.
-- **Integrations**: Tailscale LocalAPI over `/run/tailscale/tailscaled.sock` (0 `tailscale` CLI spawns; live: `rpi.taila718b6.ts.net`, `100.91.22.84`, `1/2 peers`), `systemctl --failed` + configured units, `/var/run/reboot-required`.
-- **AI Quotas**: `agy usage --json` (`/home/jxzheng/.local/bin/agy`), preserving the tool's exact group labels (`"Gemini Models"` and `"Claude and GPT models"`) and `5h` / `weekly` `remaining_fraction` + `reset_time`.
+- **Integrations**: Tailscale LocalAPI over `/run/tailscale/tailscaled.sock` (0 `tailscale` CLI spawns; example: `node.tailnet.ts.net`, `100.64.0.10`, `1/2 peers`, listing individual peers when `<= 3` peers exist and falling back to summary-only at `>= 4`), `systemctl --failed` + configured units, `/var/run/reboot-required`.
+- **AI Quotas**:
+  - `agy usage --json` (`/home/jxzheng/.local/bin/agy`), preserving the tool's exact group labels (`"Gemini Models"` and `"Claude and GPT models"`) and `5h` / `weekly` `remaining_fraction` + `reset_time`.
+  - `grok usage --json` (`/home/jxzheng/.local/bin/grok` v2.0.15), exposing plan-level monthly usage (`plan`, `period`, `usedPercent`, `resetsAt`, `payAsYouGo.mode`). Note: while `xai-grok-agent-host.cjs` defines `GetCurrentPeriodUsageResponse.PlanUsage.{auto_percent_used, api_percent_used}`, the `grok` v2.0.15 CLI only serializes a single `usedPercent` field (`AudiencePlanUsage`); Sentinel does not read `~/.grok/auth.json` to call private RPCs, and already supports `autoPercentUsed`/`apiPercentUsed` if exposed in a future CLI (or multi-group `status_file` JSON). AI quota bars display `% used` (green `<65%`, amber `65–84%`, red `>=85%`).
 
 ## 4. Unavailable Items on This Machine
 
-- **Grok Build**: No `grok-build` / `grok` CLI or quota status file is installed on this host. Displays `Grok Build quota source unavailable` in the UI. To enable later, install the CLI or point `[ai_providers.grok_build] status_file` (or `command` / `api_key_env` / `chmod 0600` `secret_file`) in `~/.config/sentinel/config.toml`.
 - **Pi-hole, Syncthing, Docker**: Not installed on this host; auto-detected as absent and omitted from the UI without errors.
 - **`vcgencmd`**: `/dev/vcio` requires root permissions; replaced by `/sys/class/hwmon/hwmon1/in0_lcrit_alarm` without `sudo`.
 - **Hardware fan & SMART**: No fan `hwmon`/`cooling_device` or SMART-capable SATA/NVMe drive attached (`mmcblk0` only).
 
 ## 5. Known Limitations & Tradeoffs
 
-- **CPU target (`<0.5%` of one core)**: On Raspberry Pi 4 idling at 600–700 MHz (`ondemand` governor), Sentinel's own steady-state CPU (`utime + stime`) was reduced from **1.7%** -> **1.1%** -> **0.663%** of one core (`~0.17%` of total 4-core capacity) with 2s live updates. That is close to, but slightly above, the `<0.5%` single-core target. Setting `fast_secs = 3` and `render_interval_ms = 3000` reduces it below 0.5% at the cost of 3s UI updates.
+- **CPU target (`<0.5%` of one core)**: On Raspberry Pi 4 idling at 600–700 MHz (`ondemand` governor), Sentinel's own steady-state CPU (`utime + stime`) was reduced from **1.7%** -> **1.1%** -> **0.663%** of one core (`~0.17%` of total 4-core capacity) at 2s live updates (`fast_secs = 2`, `render_interval_ms = 2000`). Defaults were subsequently relaxed to `fast_secs = 3`, `render_interval_ms = 3000`, `medium_secs = 15` to stay under the `<0.5%` single-core target.
 - **External `agy` child-process cost**: `agy usage --json` is an external 324 MB binary that takes ~3.5s (`1.91s` CPU time) and ~257 MB transient RSS per invocation. Raising the default AI interval from `60s` to `300s` cuts its amortized CPU impact ~5x to **~0.34%–0.38%** of one core (while Sentinel's non-AI child processes `systemctl` contribute only **~0.035%**).
 - **No Wi-Fi SSID tool without root/nl80211**: Neither `iwgetid` nor `iw` is installed on this Pi, so `wlan0` shows IP and `-26 dBm` signal strength without SSID.
 

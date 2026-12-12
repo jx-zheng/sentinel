@@ -156,6 +156,12 @@ struct TsNode {
 
 #[derive(Deserialize)]
 struct TsPeer {
+    #[serde(rename = "HostName")]
+    host_name: Option<String>,
+    #[serde(rename = "DNSName")]
+    dns_name: Option<String>,
+    #[serde(rename = "TailscaleIPs")]
+    tailscale_ips: Option<Vec<String>>,
     #[serde(rename = "Online")]
     online: Option<bool>,
 }
@@ -201,6 +207,38 @@ pub fn parse_tailscale_status(json_str: &str) -> Result<ServiceStatus, String> {
         details.push(format!("{} ({})", h, i));
     } else if let Some(i) = ip {
         details.push(i);
+    }
+
+    if let Some(ref peers) = parsed.peer {
+        if peers.len() <= 3 {
+            let mut peer_rows: Vec<(bool, String, Option<String>)> = peers
+                .values()
+                .map(|p| {
+                    let is_online = p.online == Some(true);
+                    let short_name = p
+                        .dns_name
+                        .as_deref()
+                        .and_then(|d| d.split('.').next())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| p.host_name.clone())
+                        .unwrap_or_else(|| "peer".to_string());
+                    let ipv4 = p
+                        .tailscale_ips
+                        .as_ref()
+                        .and_then(|ips| ips.iter().find(|ip| ip.contains('.')))
+                        .cloned();
+                    (is_online, short_name, ipv4)
+                })
+                .collect();
+            peer_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (is_online, name, ipv4) in peer_rows {
+                let icon = if is_online { "●" } else { "○" };
+                let ip_part = ipv4.map(|i| format!(" ({})", i)).unwrap_or_default();
+                let off_part = if is_online { "" } else { " [off]" };
+                details.push(format!("{} {}{}{}", icon, name, ip_part, off_part));
+            }
+        }
     }
 
     let mut exit_info = String::new();
@@ -261,13 +299,13 @@ mod tests {
     fn parses_tailscale_json_snapshot() {
         let raw = r#"{
             "BackendState": "Running",
-            "TailscaleIPs": ["100.91.22.84", "fd7a::1"],
+            "TailscaleIPs": ["100.64.0.10", "fd7a::1"],
             "Self": {
-                "HostName": "rpi",
-                "DNSName": "rpi.taila718b6.ts.net.",
+                "HostName": "node",
+                "DNSName": "node.tailnet.ts.net.",
                 "ExitNode": false,
                 "ExitNodeOption": false,
-                "AllowedIPs": ["100.91.22.84/32"]
+                "AllowedIPs": ["100.64.0.10/32"]
             },
             "Peer": {
                 "p1": { "Online": true },
@@ -278,7 +316,39 @@ mod tests {
         assert!(st.detected);
         assert!(st.active);
         assert!(st.summary.contains("1/2 peers"));
-        assert_eq!(st.details[0], "rpi.taila718b6.ts.net (100.91.22.84)");
+        assert_eq!(st.details[0], "node.tailnet.ts.net (100.64.0.10)");
+        assert_eq!(st.details.len(), 3);
+    }
+
+    #[test]
+    fn lists_peers_when_three_or_fewer_and_omits_when_four_or_more() {
+        let three = r#"{
+            "BackendState": "Running",
+            "TailscaleIPs": ["100.64.0.10"],
+            "Self": { "HostName": "node", "DNSName": "node.tailnet.ts.net." },
+            "Peer": {
+                "p1": { "HostName": "phone", "DNSName": "phone.tailnet.ts.net.", "TailscaleIPs": ["100.64.0.11"], "Online": false },
+                "p2": { "HostName": "laptop", "DNSName": "laptop.tailnet.ts.net.", "TailscaleIPs": ["100.64.0.12"], "Online": true }
+            }
+        }"#;
+        let st3 = parse_tailscale_status(three).unwrap();
+        assert_eq!(st3.details[1], "● laptop (100.64.0.12)");
+        assert_eq!(st3.details[2], "○ phone (100.64.0.11) [off]");
+
+        let four = r#"{
+            "BackendState": "Running",
+            "TailscaleIPs": ["100.64.0.10"],
+            "Self": { "HostName": "node", "DNSName": "node.tailnet.ts.net." },
+            "Peer": {
+                "p1": { "HostName": "a", "Online": true },
+                "p2": { "HostName": "b", "Online": true },
+                "p3": { "HostName": "c", "Online": false },
+                "p4": { "HostName": "d", "Online": false }
+            }
+        }"#;
+        let st4 = parse_tailscale_status(four).unwrap();
+        assert!(st4.summary.contains("2/4 peers"));
+        assert_eq!(st4.details.len(), 1);
     }
 
     #[test]

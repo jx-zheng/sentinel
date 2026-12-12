@@ -3,15 +3,15 @@
 # NEVER commit real API keys, tokens, or cookies.
 
 [general]
-render_interval_ms = 2000
+render_interval_ms = 3000
 ascii_mode = false
 color_mode = "auto"
 theme = "calm-dark"
 max_processes = 16
 
 [intervals]
-fast_secs = 2
-medium_secs = 10
+fast_secs = 3
+medium_secs = 15
 slow_secs = 15
 ai_quota_secs = 300
 
@@ -65,5 +65,5 @@ enabled = true
 # status_file = "~/.config/sentinel/grok_usage.json"
 api_key_env = "GROK_BUILD_API_KEY"
 # secret_file = "~/.config/sentinel/grok_build.secret"
-timeout_secs = 10
+timeout_secs = 20
 interval_secs = 300

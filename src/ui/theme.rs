@@ -102,17 +102,6 @@ impl Theme {
             self.ok
         }
     }
-
-    /// For quota remaining: high percentage is healthy, low percentage is warn/crit.
-    pub fn remaining_color(&self, pct_remaining: f64) -> Color {
-        if pct_remaining <= 15.0 {
-            self.crit
-        } else if pct_remaining <= 35.0 {
-            self.warn
-        } else {
-            self.ok
-        }
-    }
 }
 
 fn detect_color_depth() -> ColorDepth {

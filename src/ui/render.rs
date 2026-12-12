@@ -836,14 +836,16 @@ fn render_ai_quotas(frame: &mut Frame, area: Rect, snap: &Snapshot, theme: &Them
 
         for g in &p.groups {
             for w in &g.windows {
-                let pct = w.pct_remaining.unwrap_or(0.0);
-                let c = theme.remaining_color(pct);
+                let pct_used = w.pct_used().unwrap_or(0.0);
+                let c = theme.threshold_color(pct_used as f32, 65.0, 85.0);
                 let reset_str = w
                     .reset_at
                     .map(|r| format!(" · {}", format_reset_time(r, now_utc)))
                     .unwrap_or_default();
                 let abs_str = match (w.used, w.limit) {
-                    (Some(u), Some(l)) => format!(" ({:.0}/{:.0})", u, l),
+                    (Some(u), Some(l)) if w.unit.as_deref() != Some("%") => {
+                        format!(" ({:.0}/{:.0})", u, l)
+                    }
                     _ => String::new(),
                 };
                 let mut spans = vec![Span::styled(
@@ -857,12 +859,12 @@ fn render_ai_quotas(frame: &mut Frame, area: Rect, snap: &Snapshot, theme: &Them
                 )];
                 if show_bars {
                     spans.push(Span::styled(
-                        format!("{} ", render_bar(pct as f32, bar_w, theme.ascii)),
+                        format!("{} ", render_bar(pct_used as f32, bar_w, theme.ascii)),
                         Style::default().fg(c),
                     ));
                 }
                 spans.push(Span::styled(
-                    format!("{:>3.0}% rem{}", pct, abs_str),
+                    format!("{:>3.0}% used{}", pct_used, abs_str),
                     Style::default().fg(c).add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled(reset_str, theme.muted_style()));

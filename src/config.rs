@@ -136,7 +136,7 @@ pub struct GrokBuildConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            render_interval_ms: 2000,
+            render_interval_ms: 3000,
             ascii_mode: false,
             color_mode: ColorMode::Auto,
             theme: "calm-dark".to_string(),
@@ -148,8 +148,8 @@ impl Default for GeneralConfig {
 impl Default for IntervalsConfig {
     fn default() -> Self {
         Self {
-            fast_secs: 2,
-            medium_secs: 10,
+            fast_secs: 3,
+            medium_secs: 15,
             slow_secs: 15,
             ai_quota_secs: 300,
         }
@@ -265,7 +265,7 @@ impl Default for GrokBuildConfig {
             status_file: None,
             api_key_env: Some("GROK_BUILD_API_KEY".to_string()),
             secret_file: None,
-            timeout_secs: 10,
+            timeout_secs: 20,
             interval_secs: 300,
         }
     }
@@ -378,7 +378,7 @@ mod tests {
         let cfg = Config::default();
         let toml_str = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: Config = toml::from_str(&toml_str).expect("deserialize");
-        assert_eq!(parsed.intervals.fast_secs, 2);
+        assert_eq!(parsed.intervals.fast_secs, 3);
         assert_eq!(parsed.intervals.ai_quota_secs, 300);
         assert_eq!(parsed.general.max_processes, 16);
     }

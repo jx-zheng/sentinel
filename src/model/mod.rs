@@ -237,6 +237,12 @@ pub struct AiQuotaWindow {
     pub reset_at: Option<DateTime<Utc>>,
 }
 
+impl AiQuotaWindow {
+    pub fn pct_used(&self) -> Option<f64> {
+        self.pct_remaining.map(|r| (100.0 - r).clamp(0.0, 100.0))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AiModelGroup {
     pub name: String,

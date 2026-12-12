@@ -29,7 +29,7 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     }
 
     if let Ok(home) = env::var("HOME") {
-        for sub in &[".local/bin", "bin", ".cargo/bin"] {
+        for sub in &[".local/bin", ".grok/bin", "bin", ".cargo/bin"] {
             let candidate = PathBuf::from(&home).join(sub).join(name);
             if candidate.is_file() {
                 return Some(candidate);
