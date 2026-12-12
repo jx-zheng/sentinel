@@ -19,6 +19,8 @@ pub struct CpuCollector {
     thermal_path: Option<String>,
     volt_alarm_path: Option<String>,
     vcgencmd_path: Option<String>,
+    fan_path: Option<String>,
+    cooling_dir: Option<String>,
     last_slow_check: Option<Instant>,
     cached_throttled: Option<String>,
     cached_undervolt: Option<bool>,
@@ -33,6 +35,7 @@ impl CpuCollector {
         } else {
             None
         };
+        let (fan_path, cooling_dir) = find_fan_or_cooling_paths();
 
         Self {
             prev_total: None,
@@ -41,6 +44,8 @@ impl CpuCollector {
             thermal_path,
             volt_alarm_path,
             vcgencmd_path,
+            fan_path,
+            cooling_dir,
             last_slow_check: None,
             cached_throttled: None,
             cached_undervolt: None,
@@ -140,7 +145,8 @@ impl SystemCollector for CpuCollector {
                 .clone_from(&self.cached_throttled);
         }
 
-        let (fan_rpm, cooling) = read_fan_or_cooling();
+        let (fan_rpm, cooling) =
+            read_fan_or_cooling(self.fan_path.as_deref(), self.cooling_dir.as_deref());
         snap.cpu.fan_rpm = fan_rpm;
         snap.cpu.cooling_state = cooling;
     }
@@ -260,15 +266,13 @@ fn read_khz_as_mhz(path: &str) -> Option<u32> {
     Some(khz / 1000)
 }
 
-fn read_fan_or_cooling() -> (Option<u32>, Option<String>) {
+fn find_fan_or_cooling_paths() -> (Option<String>, Option<String>) {
     if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
         for entry in entries.flatten() {
             for fan in &["fan1_input", "fan2_input"] {
                 let p = entry.path().join(fan);
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    if let Ok(rpm) = raw.trim().parse::<u32>() {
-                        return (Some(rpm), None);
-                    }
+                if p.is_file() {
+                    return (Some(p.to_string_lossy().into_owned()), None);
                 }
             }
         }
@@ -282,20 +286,38 @@ fn read_fan_or_cooling() -> (Option<u32>, Option<String>) {
             let ctype = fs::read_to_string(entry.path().join("type"))
                 .unwrap_or_default()
                 .trim()
-                .to_string();
-            if ctype.to_lowercase().contains("fan") {
-                let cur = fs::read_to_string(entry.path().join("cur_state"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let max = fs::read_to_string(entry.path().join("max_state"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if !cur.is_empty() && !max.is_empty() {
-                    return (None, Some(format!("{}/{}", cur, max)));
-                }
+                .to_lowercase();
+            if ctype.contains("fan") {
+                return (None, Some(entry.path().to_string_lossy().into_owned()));
             }
+        }
+    }
+    (None, None)
+}
+
+fn read_fan_or_cooling(
+    fan_path: Option<&str>,
+    cooling_dir: Option<&str>,
+) -> (Option<u32>, Option<String>) {
+    if let Some(p) = fan_path {
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Ok(rpm) = raw.trim().parse::<u32>() {
+                return (Some(rpm), None);
+            }
+        }
+    }
+    if let Some(dir) = cooling_dir {
+        let base = Path::new(dir);
+        let cur = fs::read_to_string(base.join("cur_state"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let max = fs::read_to_string(base.join("max_state"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !cur.is_empty() && !max.is_empty() {
+            return (None, Some(format!("{}/{}", cur, max)));
         }
     }
     (None, None)

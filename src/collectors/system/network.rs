@@ -15,6 +15,11 @@ pub struct NetworkCollector {
     iw_path: Option<String>,
     last_wifi_check: Option<Instant>,
     cached_ssid: Option<String>,
+    last_meta_check: Option<Instant>,
+    cached_default_iface: Option<String>,
+    cached_addrs: HashMap<String, String>,
+    cached_link_state: String,
+    cached_link_speed: Option<u32>,
 }
 
 impl NetworkCollector {
@@ -27,6 +32,11 @@ impl NetworkCollector {
             iw_path: find_binary("iw").map(|p| p.to_string_lossy().into_owned()),
             last_wifi_check: None,
             cached_ssid: None,
+            last_meta_check: None,
+            cached_default_iface: None,
+            cached_addrs: HashMap::new(),
+            cached_link_state: "unknown".to_string(),
+            cached_link_speed: None,
         }
     }
 }
@@ -37,8 +47,16 @@ impl SystemCollector for NetworkCollector {
     }
 
     fn collect(&mut self, snap: &mut Snapshot) {
-        let default_iface = read_default_route_iface();
-        let addrs = read_interface_ipv4s();
+        let now = Instant::now();
+        let meta_due = self
+            .last_meta_check
+            .map(|t| now.duration_since(t) >= Duration::from_secs(10))
+            .unwrap_or(true);
+        if meta_due {
+            self.last_meta_check = Some(now);
+            self.cached_default_iface = read_default_route_iface();
+            self.cached_addrs = read_interface_ipv4s();
+        }
 
         self.buf.clear();
         let Ok(mut f) = fs::File::open("/proc/net/dev") else {
@@ -51,32 +69,36 @@ impl SystemCollector for NetworkCollector {
         }
 
         let counters = parse_proc_net_dev(&self.buf);
-        let primary = default_iface.or_else(|| {
+        let primary = self.cached_default_iface.clone().or_else(|| {
             counters
                 .iter()
-                .find(|(n, _, _)| n != "lo" && addrs.contains_key(n))
+                .find(|(n, _, _)| n != "lo" && self.cached_addrs.contains_key(n))
                 .map(|(n, _, _)| n.clone())
         });
 
-        let now = Instant::now();
         let dt = self
             .prev_time
             .map(|t| now.duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
 
         if let Some(ref iface) = primary {
+            if meta_due {
+                self.cached_link_state =
+                    fs::read_to_string(format!("/sys/class/net/{}/operstate", iface))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                self.cached_link_speed =
+                    fs::read_to_string(format!("/sys/class/net/{}/speed", iface))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .filter(|&v| v > 0)
+                        .map(|v| v as u32);
+            }
+
             snap.network.primary_iface = Some(iface.clone());
-            snap.network.primary_ip = addrs.get(iface).cloned();
-            snap.network.link_state =
-                fs::read_to_string(format!("/sys/class/net/{}/operstate", iface))
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "unknown".to_string());
-            snap.network.link_speed_mbps =
-                fs::read_to_string(format!("/sys/class/net/{}/speed", iface))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .filter(|&v| v > 0)
-                    .map(|v| v as u32);
+            snap.network.primary_ip = self.cached_addrs.get(iface).cloned();
+            snap.network.link_state.clone_from(&self.cached_link_state);
+            snap.network.link_speed_mbps = self.cached_link_speed;
 
             if let Some((_, rx, tx)) = counters.iter().find(|(n, _, _)| n == iface) {
                 snap.network.rx_total_bytes = *rx;
@@ -119,11 +141,17 @@ impl SystemCollector for NetworkCollector {
             snap.network.link_state = "down".to_string();
         }
 
-        snap.network.secondary_ips = addrs
-            .into_iter()
-            .filter(|(k, _)| k != "lo" && Some(k) != snap.network.primary_iface.as_ref())
-            .collect();
-        snap.network.secondary_ips.sort_by(|a, b| a.0.cmp(&b.0));
+        if meta_due {
+            snap.network.secondary_ips = self
+                .cached_addrs
+                .iter()
+                .filter(|(k, _)| {
+                    k.as_str() != "lo" && Some(*k) != snap.network.primary_iface.as_ref()
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            snap.network.secondary_ips.sort_by(|a, b| a.0.cmp(&b.0));
+        }
 
         self.prev_bytes.clear();
         for (name, rx, tx) in counters {

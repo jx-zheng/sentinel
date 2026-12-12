@@ -14,6 +14,7 @@ use ratatui::Frame;
 
 #[derive(Default)]
 pub struct RenderScratch {
+    pub cpu_raw: Vec<u16>,
     pub cpu_hist: Vec<u64>,
     pub rx_hist: Vec<u64>,
 }
@@ -296,10 +297,11 @@ fn render_system(
     frame.render_widget(Paragraph::new(lines), text_area);
 
     if spark_h > 0 {
-        let mut raw_u16 = Vec::with_capacity(60);
-        snap.cpu.history.copy_to(&mut raw_u16);
+        snap.cpu.history.copy_to(&mut scratch.cpu_raw);
         scratch.cpu_hist.clear();
-        scratch.cpu_hist.extend(raw_u16.iter().map(|&v| v as u64));
+        scratch
+            .cpu_hist
+            .extend(scratch.cpu_raw.iter().map(|&v| v as u64));
         let spark_area = Rect::new(inner.x, inner.y + text_h, inner.width, spark_h);
         let spark = Sparkline::default()
             .data(&scratch.cpu_hist)

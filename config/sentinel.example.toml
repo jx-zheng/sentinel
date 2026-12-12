@@ -11,8 +11,8 @@ max_processes = 5
 
 [intervals]
 fast_secs = 1
-medium_secs = 3
-slow_secs = 10
+medium_secs = 5
+slow_secs = 15
 ai_quota_secs = 60
 
 [thresholds]

@@ -149,8 +149,8 @@ impl Default for IntervalsConfig {
     fn default() -> Self {
         Self {
             fast_secs: 1,
-            medium_secs: 3,
-            slow_secs: 10,
+            medium_secs: 5,
+            slow_secs: 15,
             ai_quota_secs: 60,
         }
     }

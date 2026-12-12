@@ -4,16 +4,20 @@ use crate::model::{CollectorHealth, SessionEntry, Snapshot};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub struct AccessCollector {
     who_path: Option<String>,
+    cached_auth_meta: Option<(u64, SystemTime)>,
+    cached_failed_ssh: Option<usize>,
 }
 
 impl AccessCollector {
     pub fn new() -> Self {
         Self {
             who_path: find_binary("who").map(|p| p.to_string_lossy().into_owned()),
+            cached_auth_meta: None,
+            cached_failed_ssh: None,
         }
     }
 }
@@ -43,7 +47,7 @@ impl SystemCollector for AccessCollector {
                 snap.access.sessions = sessions;
                 snap.access.logged_in_users = users.into_iter().collect();
                 snap.access.ssh_session_count = ssh_count;
-                snap.access.failed_ssh_count = count_recent_failed_ssh("/var/log/auth.log");
+                snap.access.failed_ssh_count = self.count_recent_failed_ssh("/var/log/auth.log");
                 snap.access.health = CollectorHealth::Healthy;
             }
             Ok(out) => {
@@ -90,27 +94,36 @@ pub fn parse_who_output(stdout: &str) -> Vec<SessionEntry> {
     sessions
 }
 
-fn count_recent_failed_ssh(path: &str) -> Option<usize> {
-    let Ok(mut f) = File::open(path) else {
-        return None;
-    };
-    let len = fs::metadata(path).ok()?.len();
-    let tail_bytes = 64 * 1024;
-    if len > tail_bytes {
-        let _ = f.seek(SeekFrom::End(-(tail_bytes as i64)));
+impl AccessCollector {
+    fn count_recent_failed_ssh(&mut self, path: &str) -> Option<usize> {
+        let meta = fs::metadata(path).ok()?;
+        let len = meta.len();
+        let modified = meta.modified().ok()?;
+        if let Some((prev_len, prev_mod)) = self.cached_auth_meta {
+            if prev_len == len && prev_mod == modified {
+                return self.cached_failed_ssh;
+            }
+        }
+        let mut f = File::open(path).ok()?;
+        let tail_bytes = 64 * 1024;
+        if len > tail_bytes {
+            let _ = f.seek(SeekFrom::End(-(tail_bytes as i64)));
+        }
+        let mut buf = String::new();
+        f.read_to_string(&mut buf).ok()?;
+        let count = buf
+            .lines()
+            .filter(|l| {
+                l.contains("sshd")
+                    && (l.contains("Failed password")
+                        || l.contains("Invalid user")
+                        || l.contains("Connection closed by authenticating user"))
+            })
+            .count();
+        self.cached_auth_meta = Some((len, modified));
+        self.cached_failed_ssh = Some(count);
+        Some(count)
     }
-    let mut buf = String::new();
-    f.read_to_string(&mut buf).ok()?;
-    let count = buf
-        .lines()
-        .filter(|l| {
-            l.contains("sshd")
-                && (l.contains("Failed password")
-                    || l.contains("Invalid user")
-                    || l.contains("Connection closed by authenticating user"))
-        })
-        .count();
-    Some(count)
 }
 
 #[cfg(test)]

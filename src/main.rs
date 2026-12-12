@@ -206,8 +206,11 @@ fn main() {
             dirty = false;
         }
 
-        // Sleep on input events instead of busy-waiting.
-        if event::poll(Duration::from_millis(200)).unwrap_or(false) {
+        // Sleep until the next render tick (or immediately on input/resize) instead of busy-waiting.
+        let poll_timeout = render_interval
+            .saturating_sub(last_draw.elapsed())
+            .clamp(Duration::from_millis(50), Duration::from_millis(1000));
+        if event::poll(poll_timeout).unwrap_or(false) {
             if let Ok(ev) = event::read() {
                 match ev {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {

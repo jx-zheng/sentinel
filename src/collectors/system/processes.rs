@@ -1,16 +1,19 @@
 use crate::collectors::SystemCollector;
 use crate::model::{CollectorHealth, ProcessEntry, Snapshot};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 
 pub struct ProcessCollector {
     max_entries: usize,
     prev_pid_ticks: HashMap<u32, u64>,
+    next_pid_ticks: HashMap<u32, u64>,
     prev_total_ticks: Option<u64>,
     page_size: u64,
     num_cpus: f32,
     buf: String,
+    path_buf: String,
 }
 
 impl ProcessCollector {
@@ -20,10 +23,12 @@ impl ProcessCollector {
         Self {
             max_entries: max_entries.clamp(1, 16),
             prev_pid_ticks: HashMap::with_capacity(256),
+            next_pid_ticks: HashMap::with_capacity(256),
             prev_total_ticks: None,
             page_size,
             num_cpus,
             buf: String::with_capacity(512),
+            path_buf: String::with_capacity(32),
         }
     }
 }
@@ -48,8 +53,8 @@ impl SystemCollector for ProcessCollector {
             return;
         };
 
-        let mut next_pid_ticks = HashMap::with_capacity(self.prev_pid_ticks.len().max(64));
-        let mut all: Vec<ProcessEntry> = Vec::with_capacity(128);
+        self.next_pid_ticks.clear();
+        let mut all: Vec<ProcessEntry> = Vec::with_capacity(192);
 
         for entry in entries.flatten() {
             let fname = entry.file_name();
@@ -60,9 +65,10 @@ impl SystemCollector for ProcessCollector {
                 continue;
             };
 
-            let stat_path = entry.path().join("stat");
+            self.path_buf.clear();
+            let _ = write!(self.path_buf, "/proc/{}/stat", pid);
             self.buf.clear();
-            let Ok(mut f) = fs::File::open(&stat_path) else {
+            let Ok(mut f) = fs::File::open(&self.path_buf) else {
                 continue;
             };
             if f.read_to_string(&mut self.buf).is_err() {
@@ -72,7 +78,7 @@ impl SystemCollector for ProcessCollector {
                 continue;
             };
 
-            next_pid_ticks.insert(pid, proc_ticks);
+            self.next_pid_ticks.insert(pid, proc_ticks);
             let cpu_pct = match (delta_total, self.prev_pid_ticks.get(&pid)) {
                 (Some(dt), Some(&prev_t)) if proc_ticks >= prev_t && dt > 0 => {
                     let dp = proc_ticks - prev_t;
@@ -89,17 +95,16 @@ impl SystemCollector for ProcessCollector {
             });
         }
 
-        self.prev_pid_ticks = next_pid_ticks;
+        std::mem::swap(&mut self.prev_pid_ticks, &mut self.next_pid_ticks);
         snap.processes.total_count = all.len();
 
-        let mut by_cpu = all.clone();
-        by_cpu.sort_by(|a, b| {
+        all.sort_by(|a, b| {
             b.cpu_pct
                 .partial_cmp(&a.cpu_pct)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
         });
-        by_cpu.truncate(self.max_entries);
+        let by_cpu: Vec<ProcessEntry> = all.iter().take(self.max_entries).cloned().collect();
 
         all.sort_by_key(|a| std::cmp::Reverse(a.rss_bytes));
         all.truncate(self.max_entries);
