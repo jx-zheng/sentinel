@@ -1,0 +1,162 @@
+use crate::collectors::SystemCollector;
+use crate::model::{CollectorHealth, ProcessEntry, Snapshot};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+
+pub struct ProcessCollector {
+    max_entries: usize,
+    prev_pid_ticks: HashMap<u32, u64>,
+    prev_total_ticks: Option<u64>,
+    page_size: u64,
+    num_cpus: f32,
+    buf: String,
+}
+
+impl ProcessCollector {
+    pub fn new(max_entries: usize) -> Self {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let num_cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as f32;
+        Self {
+            max_entries: max_entries.clamp(1, 16),
+            prev_pid_ticks: HashMap::with_capacity(256),
+            prev_total_ticks: None,
+            page_size,
+            num_cpus,
+            buf: String::with_capacity(512),
+        }
+    }
+}
+
+impl SystemCollector for ProcessCollector {
+    fn name(&self) -> &'static str {
+        "processes"
+    }
+
+    fn collect(&mut self, snap: &mut Snapshot) {
+        let total_ticks = read_total_jiffies(&mut self.buf);
+        let delta_total = match (self.prev_total_ticks, total_ticks) {
+            (Some(prev), Some(cur)) if cur > prev => Some(cur - prev),
+            _ => None,
+        };
+        if let Some(t) = total_ticks {
+            self.prev_total_ticks = Some(t);
+        }
+
+        let Ok(entries) = fs::read_dir("/proc") else {
+            snap.processes.health = CollectorHealth::Unavailable("/proc unreadable".into());
+            return;
+        };
+
+        let mut next_pid_ticks = HashMap::with_capacity(self.prev_pid_ticks.len().max(64));
+        let mut all: Vec<ProcessEntry> = Vec::with_capacity(128);
+
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<u32>() else {
+                continue;
+            };
+
+            let stat_path = entry.path().join("stat");
+            self.buf.clear();
+            let Ok(mut f) = fs::File::open(&stat_path) else {
+                continue;
+            };
+            if f.read_to_string(&mut self.buf).is_err() {
+                continue;
+            }
+            let Some((comm, proc_ticks, rss_pages)) = parse_proc_pid_stat(&self.buf) else {
+                continue;
+            };
+
+            next_pid_ticks.insert(pid, proc_ticks);
+            let cpu_pct = match (delta_total, self.prev_pid_ticks.get(&pid)) {
+                (Some(dt), Some(&prev_t)) if proc_ticks >= prev_t && dt > 0 => {
+                    let dp = proc_ticks - prev_t;
+                    ((dp as f64 / dt as f64) * 100.0 * self.num_cpus as f64) as f32
+                }
+                _ => 0.0,
+            };
+
+            all.push(ProcessEntry {
+                pid,
+                name: comm,
+                cpu_pct,
+                rss_bytes: rss_pages * self.page_size,
+            });
+        }
+
+        self.prev_pid_ticks = next_pid_ticks;
+        snap.processes.total_count = all.len();
+
+        let mut by_cpu = all.clone();
+        by_cpu.sort_by(|a, b| {
+            b.cpu_pct
+                .partial_cmp(&a.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
+        });
+        by_cpu.truncate(self.max_entries);
+
+        all.sort_by_key(|a| std::cmp::Reverse(a.rss_bytes));
+        all.truncate(self.max_entries);
+
+        snap.processes.top_cpu = by_cpu;
+        snap.processes.top_mem = all;
+        snap.processes.health = CollectorHealth::Healthy;
+    }
+}
+
+fn read_total_jiffies(buf: &mut String) -> Option<u64> {
+    buf.clear();
+    let mut f = fs::File::open("/proc/stat").ok()?;
+    f.read_to_string(buf).ok()?;
+    let line = buf.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    for p in parts {
+        sum = sum.saturating_add(p.parse::<u64>().unwrap_or(0));
+    }
+    Some(sum)
+}
+
+/// Parse `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses.
+pub fn parse_proc_pid_stat(line: &str) -> Option<(String, u64, u64)> {
+    let lparen = line.find('(')?;
+    let rparen = line.rfind(')')?;
+    if rparen <= lparen {
+        return None;
+    }
+    let comm = line[lparen + 1..rparen].to_string();
+    let rest = line.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    // Fields after ')':
+    // 0:state 1:ppid 2:pgrp 3:session 4:tty_nr 5:tpgid 6:flags 7:minflt 8:cminflt
+    // 9:majflt 10:cmajflt 11:utime 12:stime 13:cutime 14:cstime 15:priority 16:nice
+    // 17:num_threads 18:itrealvalue 19:starttime 20:vsize 21:rss
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    // skip 13..=20 (8 fields), then 21 is rss
+    let rss: u64 = fields.nth(8)?.parse().ok()?;
+    Some((comm, utime + stime, rss))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pid_stat_with_spaces_in_comm() {
+        let sample = "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 1 0 1000 10485760 2500 18446744073709551615";
+        let (comm, ticks, rss) = parse_proc_pid_stat(sample).unwrap();
+        assert_eq!(comm, "my (weird) proc");
+        assert_eq!(ticks, 200);
+        assert_eq!(rss, 2500);
+    }
+}

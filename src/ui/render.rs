@@ -1,0 +1,755 @@
+use crate::config::Config;
+use crate::model::{CollectorHealth, Snapshot};
+use crate::ui::format::{
+    format_bytes, format_rate, format_reset_time, format_uptime, render_bar, truncate_str,
+};
+use crate::ui::layout::compute_layout;
+use crate::ui::theme::Theme;
+use chrono::{Local, Utc};
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Sparkline, Wrap};
+use ratatui::Frame;
+
+#[derive(Default)]
+pub struct RenderScratch {
+    pub cpu_hist: Vec<u64>,
+    pub rx_hist: Vec<u64>,
+}
+
+pub fn draw_dashboard(
+    frame: &mut Frame,
+    snap: &Snapshot,
+    cfg: &Config,
+    theme: &Theme,
+    paused: bool,
+    show_help: bool,
+    scratch: &mut RenderScratch,
+) {
+    let area = frame.area();
+    let layout = compute_layout(area, &cfg.panels);
+
+    if layout.header.height > 0 && layout.header.width > 0 {
+        render_header(frame, layout.header, snap, theme);
+    }
+    if let Some(r) = layout.system {
+        render_system(frame, r, snap, cfg, theme, scratch);
+    }
+    if let Some(r) = layout.network_access {
+        render_network_access(frame, r, snap, cfg, theme, scratch);
+    }
+    if let Some(r) = layout.storage {
+        render_storage(frame, r, snap, cfg, theme);
+    }
+    if let Some(r) = layout.ai_quotas {
+        render_ai_quotas(frame, r, snap, theme);
+    }
+    if let Some(r) = layout.services_periph {
+        render_services_peripherals(frame, r, snap, cfg, theme);
+    }
+    if layout.footer.height > 0 && layout.footer.width > 0 {
+        render_footer(frame, layout.footer, snap, paused, theme);
+    }
+    if show_help {
+        render_help_modal(frame, area, theme);
+    }
+}
+
+fn panel_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
+    Block::default()
+        .title(Span::styled(format!(" {} ", title), theme.title_style()))
+        .borders(Borders::ALL)
+        .border_type(theme.border_type())
+        .border_style(theme.border_style())
+}
+
+fn render_header(frame: &mut Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let now = Local::now();
+    let time_str = now.format("%Y-%m-%d %H:%M:%S %Z").to_string();
+    let model_str = snap
+        .host
+        .model
+        .as_deref()
+        .map(|m| format!(" · {}", m))
+        .unwrap_or_default();
+
+    let line1 = Line::from(vec![
+        Span::styled(
+            " SENTINEL ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(&snap.host.hostname, theme.title_style()),
+        Span::styled(model_str, theme.muted_style()),
+        Span::styled(format!("  │  {}", time_str), theme.text_style()),
+    ]);
+
+    let line2 = Line::from(vec![
+        Span::styled(
+            format!(
+                " {} · {} ({})",
+                snap.host.os_name, snap.host.kernel, snap.host.arch
+            ),
+            theme.muted_style(),
+        ),
+        Span::styled(
+            format!(
+                "  │  up {}  │  load {:.2} {:.2} {:.2}",
+                format_uptime(snap.host.uptime_secs),
+                snap.host.load_1,
+                snap.host.load_5,
+                snap.host.load_15
+            ),
+            theme.text_style(),
+        ),
+    ]);
+
+    let para = Paragraph::new(vec![line1, line2]).wrap(Wrap { trim: true });
+    frame.render_widget(para, area);
+}
+
+fn render_system(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &Snapshot,
+    cfg: &Config,
+    theme: &Theme,
+    scratch: &mut RenderScratch,
+) {
+    let block = panel_block("System", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 16 {
+        return;
+    }
+
+    let bar_w = (inner.width as usize).saturating_sub(26).clamp(8, 22);
+    let mut lines: Vec<Line> = Vec::new();
+
+    // CPU overall + temp + freq
+    let cpu_color = theme.threshold_color(
+        snap.cpu.total_pct,
+        cfg.thresholds.cpu_warn,
+        cfg.thresholds.cpu_crit,
+    );
+    let cpu_bar = render_bar(snap.cpu.total_pct, bar_w, theme.ascii);
+    let mut cpu_spans = vec![
+        Span::styled("CPU  ", theme.muted_style()),
+        Span::styled(cpu_bar, Style::default().fg(cpu_color)),
+        Span::styled(
+            format!(" {:5.1}%", snap.cpu.total_pct),
+            Style::default().fg(cpu_color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(temp) = snap.cpu.temp_c {
+        let tc = theme.threshold_color(temp, cfg.thresholds.temp_warn, cfg.thresholds.temp_crit);
+        cpu_spans.push(Span::styled(
+            format!("  {:.1}°C", temp),
+            Style::default().fg(tc),
+        ));
+    }
+    lines.push(Line::from(cpu_spans));
+
+    // Per-core + freq/governor/throttle
+    let mut core_spans = vec![Span::styled("Core ", theme.muted_style())];
+    for (i, &pct) in snap.cpu.per_core_pct.iter().take(8).enumerate() {
+        let cc = theme.threshold_color(pct, cfg.thresholds.cpu_warn, cfg.thresholds.cpu_crit);
+        core_spans.push(Span::styled(
+            format!("{}:{:>2.0}% ", i, pct),
+            Style::default().fg(cc),
+        ));
+    }
+    if let Some(mhz) = snap.cpu.freq_mhz {
+        let gov = snap.cpu.governor.as_deref().unwrap_or("");
+        core_spans.push(Span::styled(
+            format!("{}MHz {}", mhz, gov),
+            theme.muted_style(),
+        ));
+    }
+    lines.push(Line::from(core_spans));
+
+    // Optional throttling/fan line if present
+    if snap.cpu.throttled_summary.is_some()
+        || snap.cpu.fan_rpm.is_some()
+        || snap.cpu.cooling_state.is_some()
+    {
+        let mut hw_spans = Vec::new();
+        if let Some(ref th) = snap.cpu.throttled_summary {
+            let tc = if snap.cpu.undervoltage == Some(true) || th != "OK" {
+                theme.crit
+            } else {
+                theme.ok
+            };
+            hw_spans.push(Span::styled("Pwr  ", theme.muted_style()));
+            hw_spans.push(Span::styled(th.as_str(), Style::default().fg(tc)));
+        }
+        if let Some(rpm) = snap.cpu.fan_rpm {
+            hw_spans.push(Span::styled(
+                format!("  Fan: {} RPM", rpm),
+                theme.text_style(),
+            ));
+        } else if let Some(ref cs) = snap.cpu.cooling_state {
+            hw_spans.push(Span::styled(format!("  Fan: {}", cs), theme.text_style()));
+        }
+        lines.push(Line::from(hw_spans));
+    }
+
+    // Memory
+    let mem_color = theme.threshold_color(
+        snap.memory.used_pct,
+        cfg.thresholds.mem_warn,
+        cfg.thresholds.mem_crit,
+    );
+    let mem_bar = render_bar(snap.memory.used_pct, bar_w, theme.ascii);
+    lines.push(Line::from(vec![
+        Span::styled("Mem  ", theme.muted_style()),
+        Span::styled(mem_bar, Style::default().fg(mem_color)),
+        Span::styled(
+            format!(
+                " {:4.0}% ({}/{} · {} avail)",
+                snap.memory.used_pct,
+                format_bytes(snap.memory.used_bytes),
+                format_bytes(snap.memory.total_bytes),
+                format_bytes(snap.memory.available_bytes),
+            ),
+            theme.text_style(),
+        ),
+    ]));
+
+    // Swap
+    if snap.memory.swap_total_bytes > 0 {
+        let sw_color = theme.threshold_color(
+            snap.memory.swap_pct,
+            cfg.thresholds.mem_warn,
+            cfg.thresholds.mem_crit,
+        );
+        let sw_bar = render_bar(snap.memory.swap_pct, bar_w, theme.ascii);
+        lines.push(Line::from(vec![
+            Span::styled("Swap ", theme.muted_style()),
+            Span::styled(sw_bar, Style::default().fg(sw_color)),
+            Span::styled(
+                format!(
+                    " {:4.0}% ({}/{})",
+                    snap.memory.swap_pct,
+                    format_bytes(snap.memory.swap_used_bytes),
+                    format_bytes(snap.memory.swap_total_bytes),
+                ),
+                theme.muted_style(),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Swap ", theme.muted_style()),
+            Span::styled("none configured", theme.muted_style()),
+        ]));
+    }
+
+    // Reserve 2 lines for CPU sparkline if height allows
+    let spark_h = if inner.height >= lines.len() as u16 + 5 {
+        2
+    } else {
+        0
+    };
+    let text_h = inner.height.saturating_sub(spark_h);
+
+    // Top processes if room remains
+    let rem_lines = text_h as usize - lines.len().min(text_h as usize);
+    if rem_lines >= 2 && !snap.processes.top_cpu.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Top Processes ({} total)  CPU / Mem",
+                snap.processes.total_count
+            ),
+            theme.muted_style(),
+        )));
+        let rows = (rem_lines - 1).min(snap.processes.top_cpu.len());
+        let name_w = if inner.width >= 54 { 14 } else { 10 };
+        for i in 0..rows {
+            let c = &snap.processes.top_cpu[i];
+            let m = snap.processes.top_mem.get(i);
+            let left = format!(
+                "{:<w$} {:>4.1}%",
+                truncate_str(&c.name, name_w),
+                c.cpu_pct,
+                w = name_w
+            );
+            let right = if let Some(me) = m {
+                format!(
+                    " │ {:<w$} {:>5}",
+                    truncate_str(&me.name, name_w),
+                    format_bytes(me.rss_bytes),
+                    w = name_w
+                )
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(left, theme.text_style()),
+                Span::styled(right, theme.muted_style()),
+            ]));
+        }
+    }
+
+    let text_area = Rect::new(inner.x, inner.y, inner.width, text_h);
+    frame.render_widget(Paragraph::new(lines), text_area);
+
+    if spark_h > 0 {
+        let mut raw_u16 = Vec::with_capacity(60);
+        snap.cpu.history.copy_to(&mut raw_u16);
+        scratch.cpu_hist.clear();
+        scratch.cpu_hist.extend(raw_u16.iter().map(|&v| v as u64));
+        let spark_area = Rect::new(inner.x, inner.y + text_h, inner.width, spark_h);
+        let spark = Sparkline::default()
+            .data(&scratch.cpu_hist)
+            .max(1000)
+            .style(Style::default().fg(theme.accent));
+        frame.render_widget(spark, spark_area);
+    }
+}
+
+fn render_network_access(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &Snapshot,
+    cfg: &Config,
+    theme: &Theme,
+    scratch: &mut RenderScratch,
+) {
+    let title = match (cfg.panels.network, cfg.panels.access) {
+        (true, true) => "Network & Access",
+        (true, false) => "Network",
+        (false, true) => "Access",
+        (false, false) => return,
+    };
+    let block = panel_block(title, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 16 {
+        return;
+    }
+
+    let mut lines = Vec::new();
+    if cfg.panels.network {
+        let iface = snap.network.primary_iface.as_deref().unwrap_or("none");
+        let ip = snap.network.primary_ip.as_deref().unwrap_or("no IP");
+        let state_color = if snap.network.link_state == "up" {
+            theme.ok
+        } else {
+            theme.warn
+        };
+        let mut net_meta = Vec::new();
+        if let Some(spd) = snap.network.link_speed_mbps {
+            net_meta.push(format!("{}Mb/s", spd));
+        }
+        if let Some(ref ssid) = snap.network.wifi_ssid {
+            net_meta.push(format!("WiFi:{}", ssid));
+        }
+        if let Some(dbm) = snap.network.wifi_signal_dbm {
+            net_meta.push(format!("{}dBm", dbm));
+        }
+        let meta_str = if net_meta.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", net_meta.join(" "))
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", iface), theme.title_style()),
+            Span::styled(&snap.network.link_state, Style::default().fg(state_color)),
+            Span::styled(format!(" · {}{}", ip, meta_str), theme.text_style()),
+        ]));
+
+        lines.push(Line::from(vec![
+            Span::styled("RX ", Style::default().fg(theme.ok)),
+            Span::styled(
+                format!("{:<9}", format_rate(snap.network.rx_bps)),
+                theme.text_style(),
+            ),
+            Span::styled(" TX ", Style::default().fg(theme.accent)),
+            Span::styled(
+                format!("{:<9}", format_rate(snap.network.tx_bps)),
+                theme.text_style(),
+            ),
+            Span::styled(
+                format!(
+                    " (tot {}/{})",
+                    format_bytes(snap.network.rx_total_bytes),
+                    format_bytes(snap.network.tx_total_bytes)
+                ),
+                theme.muted_style(),
+            ),
+        ]));
+    }
+
+    if cfg.panels.access {
+        let users = if snap.access.logged_in_users.is_empty() {
+            "none".to_string()
+        } else {
+            snap.access.logged_in_users.join(",")
+        };
+        let mut acc_spans = vec![
+            Span::styled("SSH ", theme.muted_style()),
+            Span::styled(
+                format!("{} active", snap.access.ssh_session_count),
+                if snap.access.ssh_session_count > 0 {
+                    Style::default().fg(theme.ok)
+                } else {
+                    theme.muted_style()
+                },
+            ),
+            Span::styled(format!(" · users: {}", users), theme.text_style()),
+        ];
+        if let Some(fails) = snap.access.failed_ssh_count {
+            let fc = if fails > 10 {
+                theme.crit
+            } else if fails > 0 {
+                theme.warn
+            } else {
+                theme.muted
+            };
+            acc_spans.push(Span::styled(
+                format!(" · {} failed", fails),
+                Style::default().fg(fc),
+            ));
+        }
+        lines.push(Line::from(acc_spans));
+
+        for s in snap.access.sessions.iter().filter(|s| s.is_ssh).take(2) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {}@{} ", s.user, s.tty), theme.muted_style()),
+                Span::styled(s.source.as_deref().unwrap_or("local"), theme.text_style()),
+                Span::styled(format!(" ({})", s.login_time), theme.muted_style()),
+            ]));
+        }
+    }
+
+    let spark_h = if cfg.panels.network && inner.height >= lines.len() as u16 + 2 {
+        1
+    } else {
+        0
+    };
+    let text_h = inner.height.saturating_sub(spark_h);
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect::new(inner.x, inner.y, inner.width, text_h),
+    );
+
+    if spark_h > 0 {
+        snap.network.rx_history.copy_to(&mut scratch.rx_hist);
+        let spark_area = Rect::new(inner.x, inner.y + text_h, inner.width, 1);
+        let spark = Sparkline::default()
+            .data(&scratch.rx_hist)
+            .style(Style::default().fg(theme.ok));
+        frame.render_widget(spark, spark_area);
+    }
+}
+
+fn render_storage(frame: &mut Frame, area: Rect, snap: &Snapshot, cfg: &Config, theme: &Theme) {
+    let block = panel_block("Storage", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 16 {
+        return;
+    }
+
+    let bar_w = (inner.width as usize).saturating_sub(32).clamp(6, 16);
+    let mut lines = Vec::new();
+
+    for m in snap.storage.mounts.iter().take(4) {
+        let c = theme.threshold_color(
+            m.used_pct,
+            cfg.thresholds.disk_warn,
+            cfg.thresholds.disk_crit,
+        );
+        let bar = render_bar(m.used_pct, bar_w, theme.ascii);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<12} ", truncate_str(&m.mount_point, 12)),
+                theme.text_style(),
+            ),
+            Span::styled(bar, Style::default().fg(c)),
+            Span::styled(
+                format!(
+                    " {:>4.0}% {}/{} ({} free)",
+                    m.used_pct,
+                    format_bytes(m.used_bytes),
+                    format_bytes(m.total_bytes),
+                    format_bytes(m.free_bytes)
+                ),
+                theme.text_style(),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled("Disk I/O ", theme.muted_style()),
+        Span::styled(
+            format!(
+                "R {}  W {}",
+                format_rate(snap.storage.read_bps),
+                format_rate(snap.storage.write_bps)
+            ),
+            theme.text_style(),
+        ),
+    ]));
+
+    if !snap.storage.block_devices.is_empty() {
+        let devs: Vec<String> = snap
+            .storage
+            .block_devices
+            .iter()
+            .take(3)
+            .map(|d| {
+                let mut s = format!("{}({})", d.name, format_bytes(d.size_bytes));
+                if let Some(ref smart) = d.smart_health {
+                    s.push_str(&format!("[{}]", smart));
+                }
+                s
+            })
+            .collect();
+        lines.push(Line::from(vec![
+            Span::styled("Devices  ", theme.muted_style()),
+            Span::styled(devs.join(" "), theme.muted_style()),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_ai_quotas(frame: &mut Frame, area: Rect, snap: &Snapshot, theme: &Theme) {
+    let block = panel_block("AI Quotas", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 16 {
+        return;
+    }
+
+    let now_utc = Utc::now();
+    let mut lines = Vec::new();
+
+    if snap.ai.providers.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Collecting AI quota data...",
+            theme.muted_style(),
+        )));
+    }
+
+    for p in &snap.ai.providers {
+        let mut hdr = vec![Span::styled(
+            format!("{} ", p.provider),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+        match &p.health {
+            CollectorHealth::Healthy => {
+                if let Some(ts) = p.last_updated {
+                    hdr.push(Span::styled(
+                        format!("({})", ts.format("%H:%M")),
+                        theme.muted_style(),
+                    ));
+                }
+            }
+            CollectorHealth::Stale(reason) => {
+                let ts_str = p
+                    .last_updated
+                    .map(|t| t.format("%H:%M").to_string())
+                    .unwrap_or_else(|| "?".into());
+                hdr.push(Span::styled(
+                    format!("STALE @ {} ({})", ts_str, truncate_str(reason, 22)),
+                    Style::default().fg(theme.warn),
+                ));
+            }
+            CollectorHealth::Unavailable(reason) => {
+                hdr.push(Span::styled(
+                    reason.as_str(),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+        }
+        lines.push(Line::from(hdr));
+
+        for g in &p.groups {
+            for w in &g.windows {
+                let pct = w.pct_remaining.unwrap_or(0.0);
+                let c = theme.remaining_color(pct);
+                let reset_str = w
+                    .reset_at
+                    .map(|r| format!(" · {}", format_reset_time(r, now_utc)))
+                    .unwrap_or_default();
+                let abs_str = match (w.used, w.limit) {
+                    (Some(u), Some(l)) => format!(" ({:.0}/{:.0})", u, l),
+                    _ => String::new(),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {} [{}] ", truncate_str(&g.name, 21), w.window_name),
+                        theme.text_style(),
+                    ),
+                    Span::styled(
+                        format!("{:>3.0}% rem{}", pct, abs_str),
+                        Style::default().fg(c).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(reset_str, theme.muted_style()),
+                ]));
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_services_peripherals(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &Snapshot,
+    cfg: &Config,
+    theme: &Theme,
+) {
+    let title = match (cfg.panels.services, cfg.panels.peripherals) {
+        (true, true) => "Services & Peripherals",
+        (true, false) => "Services",
+        (false, true) => "Peripherals",
+        (false, false) => return,
+    };
+    let block = panel_block(title, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 16 {
+        return;
+    }
+
+    let mut lines = Vec::new();
+    if cfg.panels.services {
+        for svc in snap.integrations.services.iter().filter(|s| s.detected) {
+            let sc = if svc.active { theme.ok } else { theme.warn };
+            let dot = if theme.ascii { "*" } else { "●" };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", dot), Style::default().fg(sc)),
+                Span::styled(format!("{:<10} ", svc.name), theme.text_style()),
+                Span::styled(&svc.summary, theme.muted_style()),
+            ]));
+            for d in svc.details.iter().take(1) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", d),
+                    theme.muted_style(),
+                )));
+            }
+        }
+
+        let sys_ok = snap.integrations.failed_units.is_empty();
+        let sys_color = if sys_ok { theme.ok } else { theme.crit };
+        let sys_msg = if sys_ok {
+            "0 failed units".to_string()
+        } else {
+            format!("failed: {}", snap.integrations.failed_units.join(", "))
+        };
+        let mut sys_spans = vec![
+            Span::styled("systemd    ", theme.muted_style()),
+            Span::styled(sys_msg, Style::default().fg(sys_color)),
+        ];
+        if snap.integrations.reboot_required {
+            sys_spans.push(Span::styled(
+                " · REBOOT REQ",
+                Style::default().fg(theme.warn),
+            ));
+        }
+        lines.push(Line::from(sys_spans));
+    }
+
+    if cfg.panels.peripherals {
+        if !snap.peripherals.usb_devices.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("USB        ", theme.muted_style()),
+                Span::styled(snap.peripherals.usb_devices.join(", "), theme.text_style()),
+            ]));
+        }
+        if let Some(ref bt) = snap.peripherals.bluetooth_status {
+            lines.push(Line::from(vec![
+                Span::styled("Bluetooth  ", theme.muted_style()),
+                Span::styled(bt, theme.text_style()),
+            ]));
+        }
+        if !snap.peripherals.connected_displays.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Displays   ", theme.muted_style()),
+                Span::styled(
+                    snap.peripherals.connected_displays.join(", "),
+                    theme.text_style(),
+                ),
+            ]));
+        }
+        if !snap.peripherals.cameras.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Cameras    ", theme.muted_style()),
+                Span::styled(snap.peripherals.cameras.join(", "), theme.text_style()),
+            ]));
+        }
+        if !snap.peripherals.buses.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Buses      ", theme.muted_style()),
+                Span::styled(snap.peripherals.buses.join(" · "), theme.muted_style()),
+            ]));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, snap: &Snapshot, paused: bool, theme: &Theme) {
+    let state = if paused { "PAUSED" } else { "LIVE" };
+    let state_color = if paused { theme.warn } else { theme.ok };
+    let updated = snap
+        .last_render_update
+        .map(|t| t.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "--:--:--".to_string());
+
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", state),
+            Style::default()
+                .fg(state_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("updated {}  │  ", updated), theme.muted_style()),
+        Span::styled("q", Style::default().fg(theme.accent)),
+        Span::styled(" quit  ", theme.muted_style()),
+        Span::styled("r", Style::default().fg(theme.accent)),
+        Span::styled(" refresh  ", theme.muted_style()),
+        Span::styled("p", Style::default().fg(theme.accent)),
+        Span::styled(" pause  ", theme.muted_style()),
+        Span::styled("?", Style::default().fg(theme.accent)),
+        Span::styled(" help", theme.muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
+    let w = area.width.clamp(24, 54);
+    let h = area.height.clamp(7, 12);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, rect);
+    let block = panel_block("Sentinel Help", theme);
+    let text = vec![
+        Line::from(Span::styled("Keyboard Controls", theme.title_style())),
+        Line::from("  q / Ctrl+C   Quit Sentinel"),
+        Line::from("  r            Force immediate refresh"),
+        Line::from("  p            Pause / resume background updates"),
+        Line::from("  ? / Esc      Toggle / close this help"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Config: ~/.config/sentinel/config.toml",
+            theme.muted_style(),
+        )),
+    ];
+    let para = Paragraph::new(text)
+        .block(block)
+        .alignment(Alignment::Left)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(para, rect);
+}

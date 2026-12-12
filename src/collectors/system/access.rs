@@ -1,0 +1,132 @@
+use crate::collectors::cmd::{find_binary, run_command_timeout};
+use crate::collectors::SystemCollector;
+use crate::model::{CollectorHealth, SessionEntry, Snapshot};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::time::Duration;
+
+pub struct AccessCollector {
+    who_path: Option<String>,
+}
+
+impl AccessCollector {
+    pub fn new() -> Self {
+        Self {
+            who_path: find_binary("who").map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+impl SystemCollector for AccessCollector {
+    fn name(&self) -> &'static str {
+        "access"
+    }
+
+    fn collect(&mut self, snap: &mut Snapshot) {
+        let Some(ref who_bin) = self.who_path else {
+            snap.access.health = CollectorHealth::Unavailable("who command missing".into());
+            return;
+        };
+
+        match run_command_timeout(who_bin, &[], Duration::from_secs(2), 16 * 1024) {
+            Ok(out) if out.status_code == Some(0) => {
+                let sessions = parse_who_output(&out.stdout);
+                let mut users = BTreeSet::new();
+                let mut ssh_count = 0usize;
+                for s in &sessions {
+                    users.insert(s.user.clone());
+                    if s.is_ssh {
+                        ssh_count += 1;
+                    }
+                }
+                snap.access.sessions = sessions;
+                snap.access.logged_in_users = users.into_iter().collect();
+                snap.access.ssh_session_count = ssh_count;
+                snap.access.failed_ssh_count = count_recent_failed_ssh("/var/log/auth.log");
+                snap.access.health = CollectorHealth::Healthy;
+            }
+            Ok(out) => {
+                snap.access.health =
+                    CollectorHealth::Unavailable(format!("who exited {:?}", out.status_code));
+            }
+            Err(e) => {
+                snap.access.health = CollectorHealth::Unavailable(e);
+            }
+        }
+    }
+}
+
+pub fn parse_who_output(stdout: &str) -> Vec<SessionEntry> {
+    let mut sessions = Vec::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let user = parts[0].to_string();
+        let tty = parts[1].to_string();
+        let login_time = format!("{} {}", parts[2], parts[3]);
+        let source = parts
+            .get(4)
+            .map(|s| s.trim_matches(|c| c == '(' || c == ')').to_string())
+            .filter(|s| !s.is_empty());
+
+        let is_ssh = tty.starts_with("pts/")
+            && source
+                .as_deref()
+                .map(|s| !s.starts_with("tmux") && !s.starts_with(':'))
+                .unwrap_or(false);
+
+        sessions.push(SessionEntry {
+            user,
+            tty,
+            source,
+            login_time,
+            is_ssh,
+        });
+    }
+    sessions.truncate(16);
+    sessions
+}
+
+fn count_recent_failed_ssh(path: &str) -> Option<usize> {
+    let Ok(mut f) = File::open(path) else {
+        return None;
+    };
+    let len = fs::metadata(path).ok()?.len();
+    let tail_bytes = 64 * 1024;
+    if len > tail_bytes {
+        let _ = f.seek(SeekFrom::End(-(tail_bytes as i64)));
+    }
+    let mut buf = String::new();
+    f.read_to_string(&mut buf).ok()?;
+    let count = buf
+        .lines()
+        .filter(|l| {
+            l.contains("sshd")
+                && (l.contains("Failed password")
+                    || l.contains("Invalid user")
+                    || l.contains("Connection closed by authenticating user"))
+        })
+        .count();
+    Some(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_who_sessions_and_distinguishes_tmux() {
+        let sample = "\
+jxzheng  pts/0        2026-12-12 05:21 (100.91.220.28)
+jxzheng  pts/1        2026-12-11 04:48 (tmux(4295).%0)
+";
+        let sessions = parse_who_output(sample);
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions[0].is_ssh);
+        assert_eq!(sessions[0].source.as_deref(), Some("100.91.220.28"));
+        assert!(!sessions[1].is_ssh);
+    }
+}

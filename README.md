@@ -1,2 +1,164 @@
-# sentinel
-A lightweight, extensible terminal dashboard for Linux systems, services, and AI usage quotas.
+# Sentinel
+
+A lightweight, extensible always-on terminal command centre for Linux systems: hardware health, network & SSH access, storage, installed services, attached peripherals, and AI tool usage quotas in a single calm TUI designed for a permanent `tmux` pane.
+
+## Features
+
+- **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, fixed-size ring buffers, zero busy-waiting, sub-10 MB RSS, and <0.5% steady-state CPU.
+- **Layered, extensible architecture**:
+  1. **Core system collectors** (`SystemCollector`): CPU, per-core usage, temperature, frequency/governor, undervoltage/throttling, fan/cooling, memory, swap, top processes, mounts, disk I/O, block devices, network interface/Wi-Fi/throughput, SSH sessions, and attached peripherals.
+  2. **Service integrations** (`ServiceIntegration`): Tailscale, Pi-hole, Syncthing, Docker, plus systemd failed-unit and reboot-required monitoring. Optional tools auto-detect without clutter when absent.
+  3. **AI usage providers** (`AiQuotaProvider`): Antigravity (`agy usage --json`) and Grok Build, normalized into a common quota model (`provider`, `model group`, `window`, `used/limit/remaining`, `% remaining`, `reset time + countdown`, `health/staleness`).
+  4. **Responsive TUI**: Calm dark theme, green/amber/red thresholds, truecolor/256/basic fallback, Unicode & ASCII modes, and automatic multi-column to stacked layout across wide, `80x24`, and small panes.
+
+## Building and Installing
+
+Sentinel requires no `sudo` to build or install.
+
+```bash
+git clone git@github.com:jx-zheng/sentinel.git ~/dev/sentinel
+cd ~/dev/sentinel
+./scripts/install.sh
+```
+
+`install.sh` builds a stripped LTO release binary (`cargo build --release -j 2`), installs it to `~/.local/bin/sentinel`, and seeds `~/.config/sentinel/config.toml` if not already present.
+
+### Running Manually
+
+```bash
+sentinel                    # Start TUI
+sentinel --ascii            # Force ASCII borders and bars
+sentinel --color 256        # Force 256-color palette (auto | truecolor | 256 | basic)
+sentinel --config path.toml # Use explicit config file
+sentinel --once             # Collect one snapshot, print summary, and exit
+```
+
+### Keyboard Controls
+
+- `q` / `Ctrl+C`: Quit
+- `r`: Force immediate refresh of all tiers (including AI quotas)
+- `p`: Pause / resume background collection
+- `?` / `Esc`: Toggle / close help overlay
+
+## Running in `tmux`
+
+Use the included launcher script to attach to or start a `sentinel` session:
+
+```bash
+./scripts/launch.sh
+```
+
+Or manage it directly:
+
+```bash
+tmux new-session -d -s sentinel -x 120 -y 36 ~/.local/bin/sentinel
+tmux attach -t sentinel
+```
+
+### Auto-starting `sentinel` in `tmux`
+
+Add a `@reboot` cron entry (`crontab -e`) so the detached `sentinel` session starts automatically on boot:
+
+```cron
+@reboot /usr/bin/tmux new-session -d -s sentinel -x 120 -y 36 $HOME/.local/bin/sentinel
+```
+
+Or enable a user systemd service (`~/.config/systemd/user/sentinel.service`) if `systemd --user` linger is enabled:
+
+```ini
+[Unit]
+Description=Sentinel Terminal Dashboard (tmux)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/tmux new-session -d -s sentinel -x 120 -y 36 %h/.local/bin/sentinel
+ExecStop=/usr/bin/tmux kill-session -t sentinel
+
+[Install]
+WantedBy=default.target
+```
+
+## Configuration
+
+Config discovery order:
+1. `--config <PATH>`
+2. `$XDG_CONFIG_HOME/sentinel/config.toml`
+3. `~/.config/sentinel/config.toml`
+4. `./sentinel.toml`
+5. Built-in defaults
+
+See [config/sentinel.example.toml](config/sentinel.example.toml) for all options. Secrets must never be committed; use environment variables (`api_key_env`) or a `chmod 0600` local file (`secret_file`). Sentinel rejects secret files readable by group or others.
+
+## Architecture
+
+```
+src/
+├── main.rs                    # CLI parsing, terminal lifecycle, event loop
+├── config.rs                  # TOML config, discovery, safe secret loader
+├── model/mod.rs               # Normalized Snapshot, RingBuf<T, N>, CollectorHealth
+├── collectors/
+│   ├── mod.rs                 # Traits + 4-tier non-blocking scheduler
+│   ├── cmd.rs                 # Bounded, timeout-enforced subprocess runner (no shell)
+│   ├── system/                # Core Linux /proc & /sys collectors
+│   ├── services/              # Bolted-on tool integrations (Tailscale, Pi-hole, etc.)
+│   └── ai/                    # AI quota providers (Antigravity, Grok Build)
+└── ui/
+    ├── theme.rs               # Calm dark palette & color-depth fallback
+    ├── format.rs              # Bytes, rates, uptimes, reset countdowns
+    ├── layout.rs              # Pure responsive layout engine
+    └── render.rs              # Data-driven ratatui panel renderers
+```
+
+## Extending Sentinel
+
+### 1. Adding a New System Collector
+
+1. Create `src/collectors/system/<name>.rs` implementing `SystemCollector`:
+   ```rust
+   impl SystemCollector for MyCollector {
+       fn name(&self) -> &'static str { "my_collector" }
+       fn collect(&mut self, snap: &mut Snapshot) { /* update snap */ }
+   }
+   ```
+2. Export `pub mod <name>;` in `src/collectors/system/mod.rs`.
+3. Add any new fields to `Snapshot` in `src/model/mod.rs`.
+4. Instantiate and call it in the appropriate tier (`fast`, `medium`, or `slow`) and `collect_once` in `src/collectors/mod.rs`.
+
+### 2. Adding a New Service Integration
+
+1. Create `src/collectors/services/<tool>.rs` implementing `ServiceIntegration`:
+   ```rust
+   impl ServiceIntegration for MyTool {
+       fn name(&self) -> &'static str { "MyTool" }
+       fn collect(&mut self, cfg: &Config) -> ServiceStatus { /* return detected: false if absent */ }
+   }
+   ```
+2. Register it in `src/collectors/services/mod.rs` (`default_integrations`).
+3. Add an optional `[services.<tool>]` toggle in `src/config.rs` (`IntegrationToggleConfig`).
+   The UI automatically renders all `detected == true` services without touching `render.rs`.
+
+### 3. Adding a New AI Usage Provider
+
+1. Create `src/collectors/ai/<provider>.rs` implementing `AiQuotaProvider`:
+   ```rust
+   impl AiQuotaProvider for MyAiProvider {
+       fn name(&self) -> &'static str { "MyProvider" }
+       fn interval_secs(&self, cfg: &Config) -> u64 { 60 }
+       fn collect(&mut self, cfg: &Config) -> AiProviderQuota { /* normalize into AiModelGroup/AiQuotaWindow */ }
+   }
+   ```
+2. Register it in `src/collectors/ai/mod.rs` (`default_providers`).
+3. Add non-secret config + `api_key_env`/`secret_file` fields in `src/config.rs` (`AiProvidersConfig`).
+   The UI renders any `AiProviderQuota` automatically, including `Stale` and `Unavailable` states.
+
+## AI Quota Sources and Limitations
+
+- **Antigravity**: Uses `agy usage --json`, which returns exact model groups (`Gemini Models`, `Claude and GPT models`), `remaining_fraction`, and RFC3339 `reset_time` values for `5h` and `weekly` windows. Cached across refreshes and marked `STALE` with the last successful timestamp if `agy` fails.
+- **Grok Build**: Checks a configured `status_file` (JSON) or local `grok-build` / `grok` CLI (`usage --json`). If neither is present on the host, it cleanly displays `quota source unavailable` without fabricating numbers or exposing credentials.
+
+## Troubleshooting
+
+- **Colors look washed out in `tmux`**: Ensure `TERM=tmux-256color` or `COLORTERM=truecolor`, or pass `--color 256` / `--color basic`.
+- **Box borders misaligned over SSH**: Pass `--ascii` or set `ascii_mode = true` in `config.toml`.
+- **Undervoltage/throttling**: Sentinel reads `/sys/class/hwmon/*/in0_lcrit_alarm` (`rpi_volt`) without `sudo`; `vcgencmd` is only used if `/dev/vcio` is readable by the current user.
