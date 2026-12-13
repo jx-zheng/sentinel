@@ -6,8 +6,8 @@ pub mod system;
 use crate::config::Config;
 use crate::model::{
     AccessSnapshot, AiProviderQuota, AiUsageSnapshot, CpuSnapshot, HostInfo, IntegrationsSnapshot,
-    MemorySnapshot, NetworkSnapshot, PeripheralsSnapshot, ProcessSnapshot, ServiceStatus, Snapshot,
-    StorageSnapshot,
+    MemorySnapshot, NetworkSnapshot, PeripheralsSnapshot, PowerSnapshot, ProcessSnapshot,
+    ServiceStatus, Snapshot, StorageSnapshot,
 };
 use chrono::Local;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +45,7 @@ pub enum UpdateMsg {
         cpu: Box<CpuSnapshot>,
         memory: MemorySnapshot,
         network: Box<NetworkSnapshot>,
+        power: PowerSnapshot,
     },
     Medium {
         processes: ProcessSnapshot,
@@ -154,6 +155,7 @@ pub fn collect_once(cfg: &Config) -> Snapshot {
     let mut cpu = system::cpu::CpuCollector::new();
     let mut mem = system::memory::MemoryCollector::new();
     let mut net = system::network::NetworkCollector::new();
+    let mut power = system::power::PowerCollector::new();
     let mut proc_col = system::processes::ProcessCollector::new(cfg.general.max_processes);
     let mut access = system::access::AccessCollector::new();
     let mut storage = system::storage::StorageCollector::new(cfg.storage.clone());
@@ -163,6 +165,7 @@ pub fn collect_once(cfg: &Config) -> Snapshot {
     cpu.collect(&mut snap);
     mem.collect(&mut snap);
     net.collect(&mut snap);
+    power.collect(&mut snap);
     proc_col.collect(&mut snap);
     access.collect(&mut snap);
     storage.collect(&mut snap);
@@ -237,6 +240,7 @@ fn spawn_fast_worker(
             let mut cpu = system::cpu::CpuCollector::new();
             let mut mem = system::memory::MemoryCollector::new();
             let mut net = system::network::NetworkCollector::new();
+            let mut power = system::power::PowerCollector::new();
             let mut snap = Snapshot::default();
             let mut last_seq = 0u64;
             let interval = Duration::from_secs(cfg.intervals.fast_secs.max(1));
@@ -247,11 +251,13 @@ fn spawn_fast_worker(
                     cpu.collect(&mut snap);
                     mem.collect(&mut snap);
                     net.collect(&mut snap);
+                    power.collect(&mut snap);
                     let _ = tx.send(UpdateMsg::Fast {
                         host: snap.host.clone(),
                         cpu: Box::new(snap.cpu.clone()),
                         memory: snap.memory.clone(),
                         network: Box::new(snap.network.clone()),
+                        power: snap.power.clone(),
                     });
                 }
                 wait_interval_or_wake(&stop, &wake_lock, &mut last_seq, interval);

@@ -1,13 +1,15 @@
 use crate::collectors::cmd::{find_binary, run_command_timeout};
 use crate::collectors::SystemCollector;
 use crate::model::{CollectorHealth, SessionEntry, Snapshot};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 pub struct AccessCollector {
     who_path: Option<String>,
+    uid_map: HashMap<String, String>,
     cached_utmp_meta: Option<(u64, SystemTime)>,
     cached_sessions: Vec<SessionEntry>,
     cached_users: Vec<String>,
@@ -20,6 +22,7 @@ impl AccessCollector {
     pub fn new() -> Self {
         Self {
             who_path: find_binary("who").map(|p| p.to_string_lossy().into_owned()),
+            uid_map: load_uid_map(Path::new("/etc/passwd")),
             cached_utmp_meta: None,
             cached_sessions: Vec::new(),
             cached_users: Vec::new(),
@@ -62,7 +65,7 @@ impl SystemCollector for AccessCollector {
 
         match run_command_timeout(who_bin, &[], Duration::from_secs(2), 16 * 1024) {
             Ok(out) if out.status_code == Some(0) => {
-                let sessions = parse_who_output(&out.stdout);
+                let sessions = parse_who_output_with_uids(&out.stdout, &self.uid_map);
                 let mut users = BTreeSet::new();
                 let mut ssh_count = 0usize;
                 for s in &sessions {
@@ -93,14 +96,51 @@ impl SystemCollector for AccessCollector {
     }
 }
 
+pub fn load_uid_map(passwd_path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(content) = fs::read_to_string(passwd_path) else {
+        return map;
+    };
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        let Some(user) = fields.next() else {
+            continue;
+        };
+        let _pw = fields.next();
+        let Some(uid) = fields.next() else {
+            continue;
+        };
+        if !user.is_empty() && !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+            map.insert(uid.to_string(), user.to_string());
+        }
+    }
+    map
+}
+
+#[allow(dead_code)]
 pub fn parse_who_output(stdout: &str) -> Vec<SessionEntry> {
+    parse_who_output_with_uids(stdout, &HashMap::new())
+}
+
+pub fn parse_who_output_with_uids(
+    stdout: &str,
+    uid_map: &HashMap<String, String>,
+) -> Vec<SessionEntry> {
     let mut sessions = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 4 {
             continue;
         }
-        let user = parts[0].to_string();
+        let raw_user = parts[0];
+        let user = if raw_user.bytes().all(|b| b.is_ascii_digit()) {
+            uid_map
+                .get(raw_user)
+                .cloned()
+                .unwrap_or_else(|| raw_user.to_string())
+        } else {
+            raw_user.to_string()
+        };
         let tty = parts[1].to_string();
         let login_time = format!("{} {}", parts[2], parts[3]);
         let source = parts
@@ -173,5 +213,20 @@ alice  pts/1        2026-01-15 09:05 (tmux(4295).%0)
         assert!(sessions[0].is_ssh);
         assert_eq!(sessions[0].source.as_deref(), Some("100.64.0.10"));
         assert!(!sessions[1].is_ssh);
+    }
+
+    #[test]
+    fn resolves_numeric_uid_to_username_with_fallback() {
+        let mut uid_map = HashMap::new();
+        uid_map.insert("1000".to_string(), "jxzheng".to_string());
+
+        let sample = "\
+1000   pts/1        2026-12-12 22:56 (100.64.66.21)
+1001   pts/2        2026-12-12 22:57 (100.64.66.22)
+";
+        let sessions = parse_who_output_with_uids(sample, &uid_map);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].user, "jxzheng");
+        assert_eq!(sessions[1].user, "1001");
     }
 }

@@ -113,6 +113,15 @@ pub struct MemorySnapshot {
     pub swap_pct: f32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PowerSnapshot {
+    pub power_watts: Option<f32>,
+    pub power_source: Option<String>,
+    pub battery_pct: Option<u8>,
+    pub battery_status: Option<String>,
+    pub ac_online: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ProcessEntry {
@@ -270,6 +279,7 @@ pub struct Snapshot {
     pub host: HostInfo,
     pub cpu: CpuSnapshot,
     pub memory: MemorySnapshot,
+    pub power: PowerSnapshot,
     pub processes: ProcessSnapshot,
     pub storage: StorageSnapshot,
     pub network: NetworkSnapshot,

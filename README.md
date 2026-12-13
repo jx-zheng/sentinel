@@ -14,10 +14,10 @@ A lightweight, extensible always-on terminal command centre for Linux systems: h
 
 - **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, Unix socket Tailscale LocalAPI, fixed-size ring buffers, zero busy-waiting, ~3.5 MB RSS (`120x36`, flat in 10-minute soak; ~5.3 MB at `200x60`), and ~0.66% steady-state self CPU at 2s updates (defaults tuned to `3s` fast/render and `15s` medium for <0.5% single-core self CPU; external `agy`/`grok` CLIs run every `300s`).
 - **Layered, extensible architecture**:
-  1. **Core system collectors** (`SystemCollector`): CPU, per-core usage, temperature, frequency/governor, undervoltage/throttling, fan/cooling, memory, swap, top processes, mounts, disk I/O, block devices, network interface/Wi-Fi/throughput, SSH sessions, and attached peripherals.
+  1. **Core system collectors** (`SystemCollector`): CPU, per-core usage, temperature, frequency/governor, undervoltage/throttling, fan/cooling, power draw & battery status, memory, swap, top processes, mounts, disk I/O, block devices, network interface/Wi-Fi/throughput, SSH sessions, and attached peripherals.
   2. **Service integrations** (`ServiceIntegration`): Tailscale, Pi-hole, Syncthing, Docker, plus systemd failed-unit and reboot-required monitoring. Optional tools auto-detect without clutter when absent.
   3. **AI usage providers** (`AiQuotaProvider`): Antigravity (`agy usage --json`) and Grok Build (`grok usage --json`), normalized into a common quota model (`provider`, `model group`, `window`, `used/limit/remaining`, `% used`, `reset time + countdown`, `health/staleness`).
-  4. **Responsive TUI**: Calm dark theme, green/amber/red thresholds, truecolor/256/basic fallback, Unicode & ASCII modes, and automatic multi-column to stacked layout across wide, `80x24`, and small panes.
+  4. **Responsive TUI**: Calm dark theme, green/amber/red thresholds, truecolor/256/basic fallback, Unicode & ASCII modes, two-tone progress bars, lightweight 1-second diffed header clock tick (while collectors stay on their configured intervals), and automatic multi-column to stacked layout across wide, `80x24`, and small panes.
 
 ## Building and Installing
 
@@ -161,6 +161,16 @@ src/
 2. Register it in `src/collectors/ai/mod.rs` (`default_providers`).
 3. Add non-secret config + `api_key_env`/`secret_file` fields in `src/config.rs` (`AiProvidersConfig`).
    The UI renders any `AiProviderQuota` automatically, including `Stale` and `Unavailable` states.
+
+## Power Sources and Limitations
+
+Sentinel's `PowerCollector` reads `/sys` directly with zero subprocesses on standard Linux machines (and `vcgencmd pmic_read_adc` on Raspberry Pi 5 when `/dev/vcio` is present), preferring honest `unavailable` reporting over fabricated `0.0W` figures:
+
+- **Battery (`battery`)**: Uses `/sys/class/power_supply/*/power_now` (or `current_now * voltage_now`) only while a system battery is actively `Charging` or `Discharging` (filtering out `scope = Device` peripheral batteries). When plugged into AC with status `Not charging` or `Full`, battery `0.0W` is not reported as whole-system draw.
+- **Intel/AMD RAPL (`RAPL pkg`)**: Computes package wattage from `/sys/class/powercap/intel-rapl:*/energy_uj` (`package-0`) deltas across samples, handling counter wraparound and skipping the first sample. On many Linux kernels, `energy_uj` is `0400` (`root`-only) by default; when unreadable, Sentinel falls through silently.
+- **Non-battery `hwmon` (`hwmon`)**: Reads `power1_input` / `power1_average` from non-battery/non-AC hwmon devices when available.
+- **Raspberry Pi 5 PMIC (`PMIC`)**: When `/dev/vcio` and `vcgencmd` are present, queries `vcgencmd pmic_read_adc` (at most every 3s) and sums matching rail `I * V` pairs; automatically disabled on older Pi models where `pmic_read_adc` is unsupported.
+- **Unavailable**: If no active, readable sensor is available, Sentinel displays `Pwr  unavailable`.
 
 ## AI Quota Sources and Limitations
 

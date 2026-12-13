@@ -130,12 +130,27 @@ fn main() {
 
     if cli.once {
         let snap = collect_once(&cfg);
+        let mut extras = String::new();
+        if let Some(pct) = snap.power.battery_pct {
+            let st = snap.power.battery_status.as_deref().unwrap_or("unknown");
+            extras.push_str(&format!(" | bat={}% ({})", pct, st));
+        }
+        if let Some(w) = snap.power.power_watts {
+            if let Some(ref src) = snap.power.power_source {
+                extras.push_str(&format!(" | pwr={:.1}W ({})", w, src));
+            } else {
+                extras.push_str(&format!(" | pwr={:.1}W", w));
+            }
+        } else {
+            extras.push_str(" | pwr=unavailable");
+        }
         println!(
-            "{} | cpu={:.1}% | mem={:.1}% | net={:?} | ai_providers={}",
+            "{} | cpu={:.1}% | mem={:.1}% | net={:?}{} | ai_providers={}",
             snap.host.hostname,
             snap.cpu.total_pct,
             snap.memory.used_pct,
             snap.network.primary_iface,
+            extras,
             snap.ai.providers.len()
         );
         return;
@@ -158,6 +173,7 @@ fn main() {
 
     let render_interval = Duration::from_millis(cfg.general.render_interval_ms.clamp(250, 5000));
     let mut last_draw = Instant::now() - render_interval;
+    let mut last_clock_sec: i64 = Local::now().timestamp() - 1;
     let mut dirty = true;
 
     loop {
@@ -168,11 +184,13 @@ fn main() {
                     cpu,
                     memory,
                     network,
+                    power,
                 } => {
                     snap.host = host;
                     snap.cpu = *cpu;
                     snap.memory = memory;
                     snap.network = *network;
+                    snap.power = power;
                 }
                 UpdateMsg::Medium { processes, access } => {
                     snap.processes = processes;
@@ -195,21 +213,34 @@ fn main() {
             dirty = true;
         }
 
-        if dirty && last_draw.elapsed() >= render_interval {
+        let now_local = Local::now();
+        let now_sec = now_local.timestamp();
+        let clock_tick = now_sec != last_clock_sec;
+
+        if (dirty && last_draw.elapsed() >= render_interval) || clock_tick {
             if let Err(e) = guard.terminal.draw(|f| {
                 draw_dashboard(f, &snap, &cfg, &theme, paused, show_help, &mut scratch);
             }) {
                 eprintln!("render error: {}", e);
                 break;
             }
-            last_draw = Instant::now();
-            dirty = false;
+            last_clock_sec = now_sec;
+            if dirty {
+                last_draw = Instant::now();
+                dirty = false;
+            }
         }
 
-        // Sleep until the next render tick (or immediately on input/resize) instead of busy-waiting.
-        let poll_timeout = render_interval
-            .saturating_sub(last_draw.elapsed())
-            .clamp(Duration::from_millis(50), Duration::from_millis(1000));
+        // Sleep until the next wall-clock second or stats render tick instead of busy-waiting.
+        let subsec_ms = Local::now().timestamp_subsec_millis() as u64;
+        let ms_to_next_sec = 1000u64.saturating_sub(subsec_ms).saturating_add(5);
+        let poll_timeout = if dirty {
+            let stats_wait = render_interval.saturating_sub(last_draw.elapsed());
+            Duration::from_millis(ms_to_next_sec).min(stats_wait)
+        } else {
+            Duration::from_millis(ms_to_next_sec)
+        }
+        .clamp(Duration::from_millis(50), Duration::from_millis(1005));
         if event::poll(poll_timeout).unwrap_or(false) {
             if let Ok(ev) = event::read() {
                 match ev {
@@ -248,6 +279,7 @@ fn main() {
                                 );
                             });
                             last_draw = Instant::now();
+                            last_clock_sec = Local::now().timestamp();
                             dirty = false;
                         }
                     }
@@ -257,6 +289,7 @@ fn main() {
                             draw_dashboard(f, &snap, &cfg, &theme, paused, show_help, &mut scratch);
                         });
                         last_draw = Instant::now();
+                        last_clock_sec = Local::now().timestamp();
                         dirty = false;
                     }
                     _ => {}

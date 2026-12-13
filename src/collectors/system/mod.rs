@@ -4,5 +4,6 @@ pub mod host;
 pub mod memory;
 pub mod network;
 pub mod peripherals;
+pub mod power;
 pub mod processes;
 pub mod storage;
