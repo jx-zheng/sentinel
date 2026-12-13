@@ -361,14 +361,13 @@ pub fn calc_rapl_watts(
     }
     let delta_uj = if cur_uj >= prev_uj {
         cur_uj - prev_uj
-    } else if let Some(max_uj) = max_range_uj {
+    } else {
+        let max_uj = max_range_uj?;
         if max_uj > prev_uj {
             (max_uj - prev_uj) + cur_uj
         } else {
             return None;
         }
-    } else {
-        return None;
     };
     Some(((delta_uj as f64 / 1_000_000.0) / elapsed_secs) as f32)
 }

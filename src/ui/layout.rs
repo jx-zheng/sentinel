@@ -180,13 +180,13 @@ pub fn compute_layout(area: Rect, panels: &PanelsConfig) -> DashboardLayout {
 
         let mut right_items = Vec::new();
         if show_net_acc {
-            right_items.push((0usize, 34u16));
+            right_items.push((0usize, 28u16));
         }
         if panels.ai_quotas {
-            right_items.push((1usize, 34u16));
+            right_items.push((1usize, 38u16));
         }
         if show_svc_periph {
-            right_items.push((2usize, 32u16));
+            right_items.push((2usize, 34u16));
         }
         for (id, r) in split_vertical_weighted(cols[1], &right_items) {
             match id {

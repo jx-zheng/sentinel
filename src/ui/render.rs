@@ -12,12 +12,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Sparkline, Wrap};
 use ratatui::Frame;
 
+const NET_GRAPH_MIN_FLOOR_BPS: u64 = 16 * 1024;
+const NET_GRAPH_MIN_WIDTH: u16 = 30;
+const NET_GRAPH_SCALE_MAX: u64 = 1000;
+
 #[derive(Default)]
 pub struct RenderScratch {
     pub cpu_raw: Vec<u16>,
     pub cpu_hist: Vec<u64>,
     pub rx_hist: Vec<u64>,
     pub tx_hist: Vec<u64>,
+    pub rx_scaled: Vec<u64>,
+    pub tx_scaled: Vec<u64>,
 }
 
 pub fn draw_dashboard(
@@ -489,11 +495,12 @@ fn render_processes(frame: &mut Frame, area: Rect, snap: &Snapshot, theme: &Them
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn push_network_lines<'a>(
+fn push_network_header<'a>(
     lines: &mut Vec<Line<'a>>,
     snap: &'a Snapshot,
     theme: &Theme,
-    wide: bool,
+    show_tot: bool,
+    show_ifaces: bool,
 ) {
     let iface = snap.network.primary_iface.as_deref().unwrap_or("none");
     let ip = snap.network.primary_ip.as_deref().unwrap_or("no IP");
@@ -518,34 +525,24 @@ fn push_network_lines<'a>(
         format!(" ({})", net_meta.join(" "))
     };
 
-    lines.push(Line::from(vec![
+    let mut iface_spans = vec![
         Span::styled(format!("{} ", iface), theme.title_style()),
         Span::styled(&snap.network.link_state, Style::default().fg(state_color)),
         Span::styled(format!(" · {}{}", ip, meta_str), theme.text_style()),
-    ]));
-
-    lines.push(Line::from(vec![
-        Span::styled("RX ", Style::default().fg(theme.ok)),
-        Span::styled(
-            format!("{:<9}", format_rate(snap.network.rx_bps)),
-            theme.text_style(),
-        ),
-        Span::styled(" TX ", Style::default().fg(theme.accent)),
-        Span::styled(
-            format!("{:<9}", format_rate(snap.network.tx_bps)),
-            theme.text_style(),
-        ),
-        Span::styled(
+    ];
+    if show_tot {
+        iface_spans.push(Span::styled(
             format!(
-                " (tot {}/{})",
+                " · tot {}/{}",
                 format_bytes(snap.network.rx_total_bytes),
                 format_bytes(snap.network.tx_total_bytes)
             ),
             theme.muted_style(),
-        ),
-    ]));
+        ));
+    }
+    lines.push(Line::from(iface_spans));
 
-    if wide && !snap.network.secondary_ips.is_empty() {
+    if show_ifaces && !snap.network.secondary_ips.is_empty() {
         let sec: Vec<String> = snap
             .network
             .secondary_ips
@@ -558,6 +555,16 @@ fn push_network_lines<'a>(
             Span::styled(sec.join(" · "), theme.muted_style()),
         ]));
     }
+}
+
+fn compact_rates_line<'a>(snap: &'a Snapshot, peak: u64, theme: &Theme) -> Line<'a> {
+    Line::from(vec![
+        Span::styled("RX ", Style::default().fg(theme.ok)),
+        Span::styled(format_rate(snap.network.rx_bps), theme.text_style()),
+        Span::styled(" TX ", Style::default().fg(theme.accent)),
+        Span::styled(format_rate(snap.network.tx_bps), theme.text_style()),
+        Span::styled(format!(" peak {}", format_rate(peak)), theme.muted_style()),
+    ])
 }
 
 fn push_access_lines<'a>(
@@ -611,6 +618,249 @@ fn push_access_lines<'a>(
     }
 }
 
+/// Resample, lightly smooth, and scale a network rate series into `0..=1000`
+/// using `out` as a reusable buffer. Returns `(peak_bps, scale_max_bps)`.
+pub fn prepare_net_series(raw: &[u64], width: usize, out: &mut Vec<u64>) -> (u64, u64) {
+    out.clear();
+    if width == 0 || raw.is_empty() {
+        return (0, NET_GRAPH_MIN_FLOOR_BPS);
+    }
+
+    let peak = raw.iter().copied().max().unwrap_or(0);
+    let scale_max = peak.max(NET_GRAPH_MIN_FLOOR_BPS);
+
+    if raw.len() > width {
+        for i in 0..width {
+            let start = i * raw.len() / width;
+            let end = ((i + 1) * raw.len() / width).max(start + 1).min(raw.len());
+            let bucket_max = raw[start..end].iter().copied().max().unwrap_or(0);
+            out.push(bucket_max);
+        }
+    } else {
+        let pad = width - raw.len();
+        out.resize(pad, 0);
+        out.extend_from_slice(raw);
+    }
+
+    // Light 3-point in-place smoothing (0.15 / 0.70 / 0.15); keeps isolated zeros flat.
+    if out.len() >= 3 {
+        let mut prev = out[0];
+        for i in 1..(out.len() - 1) {
+            let cur = out[i];
+            let next = out[i + 1];
+            if cur == 0 && (prev == 0 || next == 0) {
+                prev = 0;
+            } else {
+                let smoothed = ((prev as f64 * 0.15) + (cur as f64 * 0.70) + (next as f64 * 0.15))
+                    .round() as u64;
+                prev = cur;
+                out[i] = smoothed.min(scale_max);
+            }
+        }
+    }
+
+    // Soft-knee relative-to-peak scaling so small-but-real traffic is visible while
+    // idle noise remains near baseline against the minimum floor.
+    let scale_f = scale_max as f64;
+    for v in out.iter_mut() {
+        if *v == 0 {
+            continue;
+        }
+        let ratio = (*v as f64 / scale_f).clamp(0.0, 1.0);
+        let scaled = (ratio.powf(0.7) * NET_GRAPH_SCALE_MAX as f64).round() as u64;
+        *v = scaled.clamp(1, NET_GRAPH_SCALE_MAX);
+    }
+
+    (peak, scale_max)
+}
+
+fn render_net_graphs(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &Snapshot,
+    theme: &Theme,
+    scratch: &mut RenderScratch,
+) {
+    if area.width < NET_GRAPH_MIN_WIDTH || area.height < 2 {
+        return;
+    }
+
+    snap.network.rx_history.copy_to(&mut scratch.rx_hist);
+    snap.network.tx_history.copy_to(&mut scratch.tx_hist);
+
+    if area.height >= 4 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+        let w = area.width as usize;
+        let (rx_peak, rx_scale) = prepare_net_series(&scratch.rx_hist, w, &mut scratch.rx_scaled);
+        let (tx_peak, tx_scale) = prepare_net_series(&scratch.tx_hist, w, &mut scratch.tx_scaled);
+
+        render_full_net_row(
+            frame,
+            rows[0],
+            "RX",
+            snap.network.rx_bps,
+            rx_peak,
+            rx_scale,
+            &scratch.rx_scaled,
+            theme.ok,
+            theme,
+        );
+        render_full_net_row(
+            frame,
+            rows[1],
+            "TX",
+            snap.network.tx_bps,
+            tx_peak,
+            tx_scale,
+            &scratch.tx_scaled,
+            theme.accent,
+            theme,
+        );
+    } else {
+        // Compact 2-row mode: 1 row for RX, 1 row for TX
+        let rx_row = Rect::new(area.x, area.y, area.width, 1);
+        let tx_row = Rect::new(area.x, area.y + 1, area.width, 1);
+        render_compact_net_row(
+            frame,
+            rx_row,
+            "RX",
+            snap.network.rx_bps,
+            &scratch.rx_hist,
+            &mut scratch.rx_scaled,
+            theme.ok,
+            theme,
+        );
+        render_compact_net_row(
+            frame,
+            tx_row,
+            "TX",
+            snap.network.tx_bps,
+            &scratch.tx_hist,
+            &mut scratch.tx_scaled,
+            theme.accent,
+            theme,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_full_net_row(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    cur_bps: u64,
+    peak_bps: u64,
+    scale_bps: u64,
+    data: &[u64],
+    color: ratatui::style::Color,
+    theme: &Theme,
+) {
+    if area.height == 0 {
+        return;
+    }
+    if area.height >= 2 {
+        let mut spans = vec![
+            Span::styled(format!("{} ", label), Style::default().fg(color)),
+            Span::styled(format_rate(cur_bps), theme.text_style()),
+            Span::styled(format!(" · peak {}", format_rate(peak_bps)), theme.muted_style()),
+        ];
+        if scale_bps != peak_bps {
+            spans.push(Span::styled(
+                format!(" (scale {})", format_rate(scale_bps)),
+                theme.muted_style(),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        frame.render_widget(
+            Sparkline::default()
+                .data(data)
+                .max(NET_GRAPH_SCALE_MAX)
+                .style(Style::default().fg(color)),
+            Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+        );
+    } else {
+        frame.render_widget(
+            Sparkline::default()
+                .data(data)
+                .max(NET_GRAPH_SCALE_MAX)
+                .style(Style::default().fg(color)),
+            area,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_net_row(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    cur_bps: u64,
+    raw: &[u64],
+    scaled_buf: &mut Vec<u64>,
+    color: ratatui::style::Color,
+    theme: &Theme,
+) {
+    let raw_peak = raw.iter().copied().max().unwrap_or(0);
+    let cur_str = format_rate(cur_bps);
+    let cur_padded = format!("{:<7} ", cur_str);
+    let right_lbl = if area.width >= 48 {
+        format!(" peak {}", format_rate(raw_peak))
+    } else {
+        format!(" pk {}", format_rate(raw_peak))
+    };
+    let lw = (label.chars().count() + 1 + cur_padded.chars().count()) as u16;
+    let rw = right_lbl.chars().count() as u16;
+    if area.width <= lw + rw + 4 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{} ", label), Style::default().fg(color)),
+                Span::styled(cur_str, theme.text_style()),
+                Span::styled(right_lbl, theme.muted_style()),
+            ])),
+            area,
+        );
+        return;
+    }
+    let spark_w = area.width - lw - rw;
+    prepare_net_series(raw, spark_w as usize, scaled_buf);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{} ", label), Style::default().fg(color)),
+            Span::styled(cur_padded, theme.text_style()),
+        ])),
+        Rect::new(area.x, area.y, lw, 1),
+    );
+    frame.render_widget(
+        Sparkline::default()
+            .data(scaled_buf.as_slice())
+            .max(NET_GRAPH_SCALE_MAX)
+            .style(Style::default().fg(color)),
+        Rect::new(area.x + lw, area.y, spark_w, 1),
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(right_lbl, theme.muted_style()))),
+        Rect::new(area.x + lw + spark_w, area.y, rw, 1),
+    );
+}
+
+fn net_combined_peak(snap: &Snapshot, scratch: &mut RenderScratch) -> u64 {
+    snap.network.rx_history.copy_to(&mut scratch.rx_hist);
+    snap.network.tx_history.copy_to(&mut scratch.tx_hist);
+    scratch
+        .rx_hist
+        .iter()
+        .chain(scratch.tx_hist.iter())
+        .copied()
+        .max()
+        .unwrap_or(0)
+}
+
 fn render_network(
     frame: &mut Frame,
     area: Rect,
@@ -626,99 +876,35 @@ fn render_network(
     }
 
     let mut lines = Vec::new();
-    push_network_lines(&mut lines, snap, theme, true);
+    push_network_header(&mut lines, snap, theme, inner.width >= 50, true);
 
     let rem = inner.height.saturating_sub(lines.len() as u16);
-    let show_both = rem >= 4;
-    let show_rx = rem >= 1;
-    let spark_total_h = if show_both {
-        rem.min(6)
-    } else if show_rx {
-        rem.min(2)
+    let graph_h = if inner.width >= NET_GRAPH_MIN_WIDTH && rem >= 4 {
+        rem.min(4)
+    } else if inner.width >= NET_GRAPH_MIN_WIDTH && rem >= 2 {
+        2
     } else {
         0
     };
-    let text_h = inner.height.saturating_sub(spark_total_h);
+
+    if graph_h == 0 {
+        let peak = net_combined_peak(snap, scratch);
+        lines.push(compact_rates_line(snap, peak, theme));
+    }
+
+    let hdr_h = (lines.len() as u16).min(inner.height);
     frame.render_widget(
         Paragraph::new(lines),
-        Rect::new(inner.x, inner.y, inner.width, text_h),
+        Rect::new(inner.x, inner.y, inner.width, hdr_h),
     );
 
-    if show_both {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(Rect::new(
-                inner.x,
-                inner.y + text_h,
-                inner.width,
-                spark_total_h,
-            ));
-        snap.network.rx_history.copy_to(&mut scratch.rx_hist);
-        snap.network.tx_history.copy_to(&mut scratch.tx_hist);
-        let max_pts = inner.width as usize;
-        let rx_skip = scratch.rx_hist.len().saturating_sub(max_pts);
-        let tx_skip = scratch.tx_hist.len().saturating_sub(max_pts);
-        let rx_slice = &scratch.rx_hist[rx_skip..];
-        let tx_slice = &scratch.tx_hist[tx_skip..];
-
-        render_labeled_sparkline(
+    if graph_h > 0 {
+        render_net_graphs(
             frame,
-            rows[0],
-            rx_slice,
-            "RX",
-            theme.ok,
+            Rect::new(inner.x, inner.y + hdr_h, inner.width, graph_h),
+            snap,
             theme,
-        );
-        render_labeled_sparkline(
-            frame,
-            rows[1],
-            tx_slice,
-            "TX",
-            theme.accent,
-            theme,
-        );
-    } else if show_rx {
-        snap.network.rx_history.copy_to(&mut scratch.rx_hist);
-        let rx_skip = scratch.rx_hist.len().saturating_sub(inner.width as usize);
-        frame.render_widget(
-            Sparkline::default()
-                .data(&scratch.rx_hist[rx_skip..])
-                .style(Style::default().fg(theme.ok)),
-            Rect::new(inner.x, inner.y + text_h, inner.width, spark_total_h),
-        );
-    }
-}
-
-fn render_labeled_sparkline(
-    frame: &mut Frame,
-    area: Rect,
-    data: &[u64],
-    label: &str,
-    color: ratatui::style::Color,
-    theme: &Theme,
-) {
-    if area.height >= 2 {
-        let peak = data.iter().copied().max().unwrap_or(0);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("{} rel · peak {}", label, format_rate(peak)),
-                theme.muted_style(),
-            ))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
-        frame.render_widget(
-            Sparkline::default()
-                .data(data)
-                .style(Style::default().fg(color)),
-            Rect::new(area.x, area.y + 1, area.width, area.height - 1),
-        );
-    } else if area.height == 1 {
-        frame.render_widget(
-            Sparkline::default()
-                .data(data)
-                .style(Style::default().fg(color)),
-            area,
+            scratch,
         );
     }
 }
@@ -758,37 +944,56 @@ fn render_network_access(
         return;
     }
 
-    let mut lines = Vec::new();
-    if cfg.panels.network {
-        push_network_lines(&mut lines, snap, theme, inner.width >= 56);
-    }
-    if cfg.panels.access {
-        let max_ssh = if inner.height >= 10 { 4 } else { 2 };
-        push_access_lines(&mut lines, snap, theme, max_ssh);
-    }
+    let mut y = inner.y;
+    let mut rem_h = inner.height;
 
-    let spark_h = if cfg.panels.network && inner.height >= lines.len() as u16 + 2 {
-        (inner.height - lines.len() as u16).min(2)
-    } else {
-        0
-    };
-    let text_h = inner.height.saturating_sub(spark_h);
-    frame.render_widget(
-        Paragraph::new(lines),
-        Rect::new(inner.x, inner.y, inner.width, text_h),
-    );
-
-    if spark_h > 0 {
-        snap.network.rx_history.copy_to(&mut scratch.rx_hist);
-        let rx_skip = scratch.rx_hist.len().saturating_sub(inner.width as usize);
-        let spark_area = Rect::new(inner.x, inner.y + text_h, inner.width, spark_h);
-        render_labeled_sparkline(
-            frame,
-            spark_area,
-            &scratch.rx_hist[rx_skip..],
-            "RX",
-            theme.ok,
+    if cfg.panels.network && rem_h > 0 {
+        let mut net_hdr = Vec::new();
+        push_network_header(
+            &mut net_hdr,
+            snap,
             theme,
+            inner.width >= 54,
+            inner.width >= 60 && rem_h >= 6,
+        );
+        let min_h_for_graph = net_hdr.len() as u16 + 2 + u16::from(cfg.panels.access);
+        let show_graph =
+            inner.width >= NET_GRAPH_MIN_WIDTH && rem_h >= min_h_for_graph;
+
+        if !show_graph {
+            let peak = net_combined_peak(snap, scratch);
+            net_hdr.push(compact_rates_line(snap, peak, theme));
+        }
+
+        let hdr_h = (net_hdr.len() as u16).min(rem_h);
+        frame.render_widget(
+            Paragraph::new(net_hdr),
+            Rect::new(inner.x, y, inner.width, hdr_h),
+        );
+        y += hdr_h;
+        rem_h = rem_h.saturating_sub(hdr_h);
+
+        if show_graph && rem_h >= 2 {
+            // Compact 2-row RX + TX sparklines directly below the interface line (no gap)
+            render_net_graphs(
+                frame,
+                Rect::new(inner.x, y, inner.width, 2),
+                snap,
+                theme,
+                scratch,
+            );
+            y += 2;
+            rem_h = rem_h.saturating_sub(2);
+        }
+    }
+
+    if cfg.panels.access && rem_h > 0 {
+        let max_ssh = (rem_h as usize).saturating_sub(1).min(4);
+        let mut acc_lines = Vec::new();
+        push_access_lines(&mut acc_lines, snap, theme, max_ssh);
+        frame.render_widget(
+            Paragraph::new(acc_lines),
+            Rect::new(inner.x, y, inner.width, rem_h),
         );
     }
 }
@@ -1299,5 +1504,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn net_series_keeps_idle_noise_low_and_small_traffic_visible() {
+        let mut out = Vec::new();
+        let raw = vec![0, 200, 0, 6 * 1024, 16 * 1024];
+        let (peak, scale) = prepare_net_series(&raw, 10, &mut out);
+        assert_eq!(peak, 16 * 1024);
+        assert_eq!(scale, NET_GRAPH_MIN_FLOOR_BPS);
+        assert_eq!(out.len(), 10);
+        // Leading zero padding stays 0
+        assert_eq!(out[0], 0);
+        // 200 B/s idle noise stays low (< 15% of 1000)
+        assert!(out[6] < 150, "idle noise too high: {}", out[6]);
+        // 6 KiB/s real traffic is clearly visible (> 35% of 1000)
+        assert!(out[8] > 350, "small traffic too low: {}", out[8]);
+    }
+
+    #[test]
+    fn net_series_resamples_long_history_preserving_bursts() {
+        let mut raw = vec![16 * 1024; 240];
+        raw[50] = 512 * 1024;
+        let mut out = Vec::new();
+        let (peak, scale) = prepare_net_series(&raw, 40, &mut out);
+        assert_eq!(peak, 512 * 1024);
+        assert_eq!(scale, 512 * 1024);
+        assert_eq!(out.len(), 40);
+        assert!(out.iter().all(|&v| v > 0), "no sparse zero gaps");
+        assert!(out.iter().copied().max().unwrap() >= 700, "burst preserved");
+    }
+
+    #[test]
+    fn renders_network_rx_tx_across_large_medium_and_small_sizes() {
+        let mut snap = sample_snapshot();
+        snap.network.rx_bps = 6 * 1024;
+        snap.network.tx_bps = 2 * 1024;
+        for i in 0..40u64 {
+            snap.network.rx_history.push(4 * 1024 + (i % 5) * 2048);
+            snap.network.tx_history.push(1024 + (i % 3) * 1024);
+        }
+
+        // Large extra-wide: full labelled RX + TX graphs, peak >= 16K so no redundant `(scale ...)`
+        let large = render_to_lines(200, 50, &snap).join("\n");
+        assert!(large.contains("RX 6K/s · peak"));
+        assert!(large.contains("TX 2K/s · peak"));
+        assert_eq!(large.matches("RX 6K/s").count(), 1, "no duplicated RX rate");
+        assert_eq!(large.matches("TX 2K/s").count(), 1, "no duplicated TX rate");
+
+        // Medium: compact 2-row RX + TX sparklines, no duplicated rates
+        for (w, h) in [(120, 36), (80, 24)] {
+            let med = render_to_lines(w, h, &snap).join("\n");
+            assert_eq!(med.matches("RX 6K/s").count(), 1, "at {}x{}\n{}", w, h, med);
+            assert_eq!(med.matches("TX 2K/s").count(), 1, "at {}x{}\n{}", w, h, med);
+            assert!(!med.contains("(scale "), "no redundant scale at {}x{}", w, h);
+        }
+
+        // Small / Fire-tablet: graph hidden cleanly, compact RX/TX/peak line shown
+        for (w, h) in [(56, 16), (30, 18)] {
+            let small = render_to_lines(w, h, &snap).join("\n");
+            assert!(small.contains("RX 6K/s TX 2K/s peak"), "at {}x{}\n{}", w, h, small);
+            assert!(!small.contains("(scale "), "graph should be hidden at {}x{}", w, h);
+        }
+        let tiny = render_to_lines(40, 12, &snap).join("\n");
+        assert!(tiny.contains("System"));
     }
 }
