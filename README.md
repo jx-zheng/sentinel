@@ -6,6 +6,10 @@
 
 A lightweight, extensible always-on terminal command centre for Linux systems: hardware health, network & SSH access, storage, installed services, attached peripherals, and AI tool usage quotas in a single calm TUI designed for a permanent `tmux` pane.
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="Sentinel dashboard screenshot" width="900">
+</p>
+
 ## Features
 
 - **Low-overhead native Rust binary**: direct `/proc` and `/sys` parsing, Unix socket Tailscale LocalAPI, fixed-size ring buffers, zero busy-waiting, ~3.5 MB RSS (`120x36`, flat in 10-minute soak; ~5.3 MB at `200x60`), and ~0.66% steady-state self CPU at 2s updates (defaults tuned to `3s` fast/render and `15s` medium for <0.5% single-core self CPU; external `agy`/`grok` CLIs run every `300s`).
